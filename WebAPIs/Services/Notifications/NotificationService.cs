@@ -1,0 +1,172 @@
+using System.Data;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using WebAPIs.Data;
+using WebAPIs.Errors;
+using WebAPIs.Models;
+using WebAPIs.Models.Notifications;
+using WebAPIs.Services.Auth;
+using WebAPIs.Services.Common;
+
+namespace WebAPIs.Services.Notifications;
+
+// * A user's notifications, manual reminders, and the new-comment notifications
+// ? Notifications are stored in NOTIFICATION; NotificationDispatcher pushes new rows live over SignalR.
+public class NotificationService
+{
+    private const int PreviewLength = 80;
+
+    private readonly BiitDbContext _db;
+    private readonly NotificationSignal _signal;
+    private readonly DirectorAuthority _directorAuthority;
+    private readonly ILogger<NotificationService> _logger;
+
+    public NotificationService(BiitDbContext db, NotificationSignal signal, DirectorAuthority directorAuthority, ILogger<NotificationService> logger)
+    {
+        _db = db;
+        _signal = signal;
+        _directorAuthority = directorAuthority;
+        _logger = logger;
+    }
+
+    // * The latest 100 notifications of this user (same rule as dbo.usp_GetNotifications)
+    public async Task<NotificationListResponse> ListAsync(ActorContext actor, bool unreadOnly)
+    {
+        NotificationListResponse response = new NotificationListResponse();
+        response.UnreadCount = await _db.Notifications.AsNoTracking().CountAsync(n => n.RecipientUserId == actor.UserId && n.ReadAt == null);
+        response.Items = await _db.Notifications.AsNoTracking()
+            .Where(n => n.RecipientUserId == actor.UserId && (!unreadOnly || n.ReadAt == null))
+            .OrderByDescending(n => n.NotificationId)
+            .Take(100)
+            .Select(n => new NotificationResponse
+            {
+                NotificationId = n.NotificationId,
+                EventType = n.EventType,
+                Message = n.MessageText,
+                PaperId = n.PaperId,
+                CreatedAtUtc = DateTime.SpecifyKind(n.CreatedAt, DateTimeKind.Utc),
+                ReadAtUtc = n.ReadAt == null ? null : DateTime.SpecifyKind(n.ReadAt.Value, DateTimeKind.Utc),
+                Popup = n.EventType == NotificationEvents.NewComment
+            })
+            .ToListAsync();
+        return response;
+    }
+
+    // * Mark one of the user's own notifications as read (dbo.usp_MarkNotificationRead)
+    public async Task MarkReadAsync(ActorContext actor, int notificationId)
+    {
+        bool owned = await _db.Notifications.AsNoTracking().AnyAsync(n => n.NotificationId == notificationId && n.RecipientUserId == actor.UserId);
+        if (!owned)
+        {
+            throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Notification not found.");
+        }
+
+        await StoredProcedure.ExecuteAsync(_db, "dbo.usp_MarkNotificationRead",
+            new SqlParameter("@ActorId", SqlDbType.Int) { Value = actor.UserId },
+            new SqlParameter("@NotificationId", SqlDbType.Int) { Value = notificationId });
+    }
+
+    public async Task<int> MarkAllReadAsync(ActorContext actor)
+    {
+        // ? Only this user's unread rows
+        return await _db.Notifications
+            .Where(n => n.RecipientUserId == actor.UserId && n.ReadAt == null)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.ReadAt, DateTime.UtcNow));
+    }
+
+    // * Director (or Acting Director) reminds the setter of one pending paper (dbo.usp_RemindPaperSetter)
+    public async Task RemindSetterAsync(ActorContext actor, int paperId)
+    {
+        int? delegationId = await _directorAuthority.RequireAsync(actor);
+        bool pending = await _db.PaperAssignments.AsNoTracking()
+            .AnyAsync(a => a.PaperId == paperId && a.EndedAt == null && a.Paper.DeletedAt == null
+                && (a.Paper.WorkflowStatus == "ASSIGNED" || a.Paper.WorkflowStatus == "DRAFT" || a.Paper.WorkflowStatus == "CHANGES_REQUESTED"));
+        if (!pending)
+        {
+            throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "This paper has no pending setter to remind.");
+        }
+
+        await StoredProcedure.ExecuteAsync(_db, "dbo.usp_RemindPaperSetter",
+            new SqlParameter("@ActorId", SqlDbType.Int) { Value = actor.UserId },
+            new SqlParameter("@PaperId", SqlDbType.Int) { Value = paperId },
+            new SqlParameter("@DelegationId", SqlDbType.Int) { Value = (object?)delegationId ?? DBNull.Value });
+        _signal.Wake();
+        _logger.LogInformation("User {UserId} reminded the setter of paper {PaperId}", actor.UserId, paperId);
+    }
+
+    // * NEW_COMMENT for the people involved: the paper's setter and the author of the comment being answered
+    // ! Never the commenter; one notification per person
+    public async Task NotifyNewCommentAsync(int commentId)
+    {
+        var comment = await _db.Comments.AsNoTracking()
+            .Where(c => c.CommentId == commentId)
+            .Select(c => new
+            {
+                c.CommentId,
+                c.AuthorUserId,
+                AuthorName = c.AuthorUser.FullName,
+                c.CommentText,
+                c.PaperItemId,
+                c.ParentCommentId,
+                c.PaperVersion.PaperId,
+                CourseCode = c.PaperVersion.Paper.CourseExam.Offering.Course.CourseCode,
+                ExamType = c.PaperVersion.Paper.CourseExam.ExamCycle.ExamType,
+                QuestionNumber = c.PaperItem == null ? (int?)null : c.PaperItem.SortOrder
+            })
+            .FirstAsync();
+
+        HashSet<int> recipients = new HashSet<int>();
+        int? setter = await _db.PaperAssignments.AsNoTracking()
+            .Where(a => a.PaperId == comment.PaperId && a.EndedAt == null)
+            .Select(a => (int?)a.SetterUserId)
+            .FirstOrDefaultAsync();
+        if (setter != null)
+        {
+            recipients.Add(setter.Value);
+        }
+
+        // ? A reply also reaches whoever wrote the comment it answers, and the thread's first comment
+        int? parentId = comment.ParentCommentId;
+        int hops = 0;
+        while (parentId != null && hops < 20)
+        {
+            var parent = await _db.Comments.AsNoTracking().Where(c => c.CommentId == parentId).Select(c => new { c.AuthorUserId, c.ParentCommentId }).FirstOrDefaultAsync();
+            if (parent == null)
+            {
+                break;
+            }
+
+            recipients.Add(parent.AuthorUserId);
+            parentId = parent.ParentCommentId;
+            hops++;
+        }
+
+        recipients.Remove(comment.AuthorUserId);
+        if (recipients.Count == 0)
+        {
+            return;
+        }
+
+        string where = comment.PaperItemId == null ? "the paper" : $"Q{comment.QuestionNumber}";
+        string kind = comment.ParentCommentId == null ? "commented on" : "replied about";
+        string preview = comment.CommentText.Length > PreviewLength ? comment.CommentText.Substring(0, PreviewLength) + "..." : comment.CommentText;
+        string message = $"{comment.AuthorName} {kind} {where} of {comment.CourseCode} {comment.ExamType}: \"{preview}\"";
+
+        DateTime now = DateTime.UtcNow;
+        foreach (int recipient in recipients)
+        {
+            _db.Notifications.Add(new Notification
+            {
+                RecipientUserId = recipient,
+                PaperId = comment.PaperId,
+                EventType = NotificationEvents.NewComment,
+                MessageText = message,
+                CreatedAt = now
+            });
+        }
+
+        await _db.SaveChangesAsync();
+        _signal.Wake();
+        _logger.LogInformation("Comment {CommentId} notified {Count} recipient(s)", commentId, recipients.Count);
+    }
+}

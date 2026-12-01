@@ -1,0 +1,61 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Ll]og/
+[Ll]ogs/
+*.log
+
+# Visual Studio / Rider / VS Code user state
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# NuGet
+*.nupkg
+*.snupkg
+packages/
+
+# Test results
+TestResults/
+[Tt]est[Rr]esult*/
+# Test coverage reports (not source folders named Coverage)
+coverage-report*/
+coveragereport/
+*.coverage
+*.coveragexml
+coverage.cobertura.xml
+
+# Secrets and local configuration
+appsettings.*.local.json
+appsettings.Local.json
+*.pfx
+*.p12
+.env
+secrets.json
+
+# Workbooks and datesheets (may contain credentials) - keep out of Git
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+
+# Runtime file storage (keep folder structure via .gitkeep only)
+**/FileStorage/**/*
+!**/FileStorage/**/
+!**/FileStorage/**/.gitkeep
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local machine-learning model files (downloaded, ~90 MB; see Similarity:ModelDirectory)
+SemanticModel/

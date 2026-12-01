@@ -1,0 +1,37 @@
+@WebAPIs_HostAddress = http://localhost:5266
+# ! Fill these in locally; never commit real credentials or session IDs.
+@Email = your.email@example.com
+@Password = your-password
+@SessionId = paste-sessionId-from-login
+
+### Sign in
+POST {{WebAPIs_HostAddress}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "{{Email}}",
+  "password": "{{Password}}"
+}
+
+### Current user and active role
+GET {{WebAPIs_HostAddress}}/api/auth/me
+X-Session-Id: {{SessionId}}
+
+### Switch active role
+POST {{WebAPIs_HostAddress}}/api/auth/switch-role
+X-Session-Id: {{SessionId}}
+Content-Type: application/json
+
+{
+  "userRoleId": 1
+}
+
+### Director only: active role grants
+GET {{WebAPIs_HostAddress}}/api/director/role-grants
+X-Session-Id: {{SessionId}}
+
+### Sign out
+POST {{WebAPIs_HostAddress}}/api/auth/logout
+X-Session-Id: {{SessionId}}
+
+###
