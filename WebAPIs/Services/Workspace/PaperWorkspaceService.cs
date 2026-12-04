@@ -106,6 +106,20 @@ public class PaperWorkspaceService
         response.MainMarks = response.MainItems.Sum(i => i.Marks);
         response.MarksMatch = response.MainMarks == response.RequiredMarks;
         response.TrashCount = await _db.PaperItems.AsNoTracking().CountAsync(i => i.PaperVersionId == versionId && i.Placement == Placements.Trash);
+        response.AssignmentsAvailable = await AssignmentsAvailableAsync();
+        if (response.AssignmentsAvailable)
+        {
+            // ? Open positions belong to the draft; a frozen version has none
+            if (context.IsEditable)
+            {
+                response.Assignments = await GetOpenAssignmentsAsync(actor, context.PaperId);
+                if (context.IsSetter)
+                {
+                    response.AssignableTeachers = await GetAssignableTeachersAsync(actor, context.PaperId);
+                }
+            }
+        }
+
         return response;
     }
 
@@ -225,7 +239,20 @@ public class PaperWorkspaceService
         RequireEditable(context, request.ExpectedRowVersion);
 
         string placement = request.Placement;
-        if (paperItemId == null)
+        if (request.QuestionAssignmentId != null)
+        {
+            // ! Only the assigned teacher fills an open position; it always goes into the Full Paper
+            await RequireAssignmentsAsync();
+            bool mine = await _db.QuestionAssignments.AsNoTracking().AnyAsync(a => a.QuestionAssignmentId == request.QuestionAssignmentId
+                && a.PaperId == context.PaperId && a.AssignedToUserId == actor.UserId && a.QuestionId == null && a.CancelledAt == null);
+            if (paperItemId != null || !mine)
+            {
+                throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "This question is not assigned to you.");
+            }
+
+            placement = Placements.Main;
+        }
+        else if (paperItemId == null)
         {
             // ! Contributors add EXTRA questions; only the setter adds MAIN questions
             if (placement == Placements.Main && !context.IsSetter)
@@ -237,17 +264,19 @@ public class PaperWorkspaceService
         {
             var item = await _db.PaperItems.AsNoTracking()
                 .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
-                .Select(i => new { i.Placement, i.QuestionVersion.Question.AuthorUserId })
+                .Select(i => new { i.Placement, i.QuestionVersion.QuestionId, i.QuestionVersion.Question.AuthorUserId })
                 .FirstOrDefaultAsync();
             if (item == null || item.Placement == Placements.Trash)
             {
                 throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found in this draft.");
             }
 
-            // ! The setter edits any question; a contributor edits only their own EXTRA questions
-            if (!context.IsSetter && (item.AuthorUserId != actor.UserId || item.Placement != Placements.Extra))
+            // ! The setter edits any question; a contributor edits their own EXTRA questions
+            // ! and a question that was assigned to them
+            bool ownExtra = item.AuthorUserId == actor.UserId && item.Placement == Placements.Extra;
+            if (!context.IsSetter && !ownExtra && !(await GetAssignedQuestionIdsAsync(actor, context.PaperId)).Contains(item.QuestionId))
             {
-                throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "You can edit only your own EXTRA questions.");
+                throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "You can edit only your own EXTRA questions and questions assigned to you.");
             }
 
             placement = item.Placement;
@@ -258,7 +287,8 @@ public class PaperWorkspaceService
         string partsJson = JsonSerializer.Serialize(QuestionValidator.ToProcedureParts(request.Parts));
         string mappingsJson = JsonSerializer.Serialize(QuestionValidator.ToProcedureMappings(request.CloMappings));
 
-        Dictionary<string, object?> row = await RunDraftProcedureAsync(context, request.ExpectedRowVersion, "dbo.usp_SaveQuestion",
+        List<SqlParameter> parameters = new List<SqlParameter>
+        {
             new SqlParameter("@ActorId", SqlDbType.Int) { Value = actor.UserId },
             new SqlParameter("@VersionId", SqlDbType.Int) { Value = versionId },
             new SqlParameter("@ExpectedRowVersion", SqlDbType.Binary, 8) { Value = ParseRowVersion(request.ExpectedRowVersion) },
@@ -267,7 +297,15 @@ public class PaperWorkspaceService
             new SqlParameter("@PartsJson", SqlDbType.NVarChar, -1) { Value = partsJson },
             new SqlParameter("@CloMappingsJson", SqlDbType.NVarChar, -1) { Value = mappingsJson },
             new SqlParameter("@PaperItemId", SqlDbType.Int) { Value = (object?)paperItemId ?? DBNull.Value },
-            new SqlParameter("@Placement", SqlDbType.NVarChar, 40) { Value = placement });
+            new SqlParameter("@Placement", SqlDbType.NVarChar, 40) { Value = placement }
+        };
+        // ? Passed only when used, so saving still works on a database without assignments
+        if (request.QuestionAssignmentId != null)
+        {
+            parameters.Add(new SqlParameter("@QuestionAssignmentId", SqlDbType.Int) { Value = request.QuestionAssignmentId });
+        }
+
+        Dictionary<string, object?> row = await RunDraftProcedureAsync(context, request.ExpectedRowVersion, "dbo.usp_SaveQuestion", parameters.ToArray());
 
         DraftChangeResponse response = ToChangeResponse(versionId, row);
         _logger.LogInformation("User {UserId} saved question version {QuestionVersionId} (item {PaperItemId}) in paper version {VersionId}",
@@ -283,6 +321,121 @@ public class PaperWorkspaceService
         {
             Dictionary<string, string[]> errors = new Dictionary<string, string[]> { ["Question"] = problems.ToArray() };
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "The question needs correction.", errors);
+        }
+    }
+
+    // ---------- Question assignments ----------
+
+    // * The setter assigns a new Full Paper position (assignmentId null) or changes its teacher
+    public async Task<DraftChangeResponse> AssignQuestionAsync(ActorContext actor, int versionId, int? assignmentId, AssignQuestionRequest request)
+    {
+        VersionContext context = await LoadSetterContextAsync(actor, versionId, request.ExpectedRowVersion);
+        await RequireAssignmentsAsync();
+        if (assignmentId != null)
+        {
+            await RequireOpenAssignmentAsync(context.PaperId, assignmentId.Value);
+        }
+
+        List<AssignableTeacherResponse> teachers = await GetAssignableTeachersAsync(actor, context.PaperId);
+        if (!teachers.Any(t => t.UserId == request.TeacherUserId))
+        {
+            throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Choose another teacher of this course.");
+        }
+
+        Dictionary<string, object?> row = await RunDraftProcedureAsync(context, request.ExpectedRowVersion, "dbo.usp_AssignQuestion",
+            new SqlParameter("@ActorId", SqlDbType.Int) { Value = actor.UserId },
+            new SqlParameter("@VersionId", SqlDbType.Int) { Value = versionId },
+            new SqlParameter("@ExpectedRowVersion", SqlDbType.Binary, 8) { Value = ParseRowVersion(request.ExpectedRowVersion) },
+            new SqlParameter("@TeacherUserId", SqlDbType.Int) { Value = request.TeacherUserId },
+            new SqlParameter("@QuestionAssignmentId", SqlDbType.Int) { Value = (object?)assignmentId ?? DBNull.Value });
+        DraftChangeResponse response = ToChangeResponse(versionId, row);
+        response.QuestionAssignmentId = Convert.ToInt32(row["question_assignment_id"]);
+        _logger.LogInformation("Setter {UserId} assigned question position {AssignmentId} to user {TeacherId} in paper version {VersionId}",
+            actor.UserId, response.QuestionAssignmentId, request.TeacherUserId, versionId);
+        return response;
+    }
+
+    // * The setter removes a position that has not been written yet
+    public async Task<DraftChangeResponse> CancelAssignmentAsync(ActorContext actor, int versionId, int assignmentId, string expectedRowVersion)
+    {
+        VersionContext context = await LoadSetterContextAsync(actor, versionId, expectedRowVersion);
+        await RequireAssignmentsAsync();
+        await RequireOpenAssignmentAsync(context.PaperId, assignmentId);
+        Dictionary<string, object?> row = await RunDraftProcedureAsync(context, expectedRowVersion, "dbo.usp_CancelQuestionAssignment",
+            new SqlParameter("@ActorId", SqlDbType.Int) { Value = actor.UserId },
+            new SqlParameter("@VersionId", SqlDbType.Int) { Value = versionId },
+            new SqlParameter("@ExpectedRowVersion", SqlDbType.Binary, 8) { Value = ParseRowVersion(expectedRowVersion) },
+            new SqlParameter("@QuestionAssignmentId", SqlDbType.Int) { Value = assignmentId });
+        DraftChangeResponse response = ToChangeResponse(versionId, row);
+        response.QuestionAssignmentId = assignmentId;
+        return response;
+    }
+
+    // * False on a database where Database/002_QuestionAssignment.sql has not been run
+    public async Task<bool> AssignmentsAvailableAsync()
+    {
+        int found = await _db.Database
+            .SqlQuery<int>($"SELECT CASE WHEN OBJECT_ID('dbo.QUESTION_ASSIGNMENT','U') IS NULL THEN 0 ELSE 1 END AS Value")
+            .SingleAsync();
+        return found == 1;
+    }
+
+    // * Positions still waiting for their question, in paper order
+    public async Task<List<QuestionAssignmentResponse>> GetOpenAssignmentsAsync(ActorContext actor, int paperId)
+    {
+        return await _db.QuestionAssignments.AsNoTracking()
+            .Where(a => a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null)
+            .OrderBy(a => a.SortOrder)
+            .Select(a => new QuestionAssignmentResponse
+            {
+                QuestionAssignmentId = a.QuestionAssignmentId,
+                SortOrder = a.SortOrder,
+                TeacherUserId = a.AssignedToUserId,
+                TeacherName = a.AssignedToUser.FullName,
+                IsMine = a.AssignedToUserId == actor.UserId
+            })
+            .ToListAsync();
+    }
+
+    private async Task<List<AssignableTeacherResponse>> GetAssignableTeachersAsync(ActorContext actor, int paperId)
+    {
+        return await _db.PaperParticipants.AsNoTracking()
+            .Where(p => p.PaperId == paperId && p.LeftAt == null && p.TeacherUserId != actor.UserId)
+            .OrderBy(p => p.TeacherUser.FullName)
+            .Select(p => new AssignableTeacherResponse { UserId = p.TeacherUserId, FullName = p.TeacherUser.FullName })
+            .ToListAsync();
+    }
+
+    // * Questions of this paper that were assigned to the signed-in teacher
+    private async Task<HashSet<int>> GetAssignedQuestionIdsAsync(ActorContext actor, int paperId)
+    {
+        if (!await AssignmentsAvailableAsync())
+        {
+            return new HashSet<int>();
+        }
+
+        List<int> ids = await _db.QuestionAssignments.AsNoTracking()
+            .Where(a => a.PaperId == paperId && a.AssignedToUserId == actor.UserId && a.QuestionId != null && a.CancelledAt == null)
+            .Select(a => a.QuestionId!.Value)
+            .ToListAsync();
+        return ids.ToHashSet();
+    }
+
+    private async Task RequireAssignmentsAsync()
+    {
+        if (!await AssignmentsAvailableAsync())
+        {
+            throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "Assigning questions is not set up on this database yet.");
+        }
+    }
+
+    private async Task RequireOpenAssignmentAsync(int paperId, int assignmentId)
+    {
+        bool open = await _db.QuestionAssignments.AsNoTracking()
+            .AnyAsync(a => a.QuestionAssignmentId == assignmentId && a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null);
+        if (!open)
+        {
+            throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "This assignment is already closed.");
         }
     }
 
@@ -826,6 +979,7 @@ public class PaperWorkspaceService
             })
             .ToListAsync();
         List<int> questionVersionIds = items.Select(i => i.QuestionVersionId).ToList();
+        HashSet<int> assignedToMe = context.IsContributor ? await GetAssignedQuestionIdsAsync(actor, context.PaperId) : new HashSet<int>();
 
         var parts = await _db.QuestionParts.AsNoTracking()
             .Where(p => questionVersionIds.Contains(p.QuestionVersionId))
@@ -859,7 +1013,8 @@ public class PaperWorkspaceService
             response.Difficulty = item.Difficulty;
             response.AuthorUserId = item.AuthorUserId;
             response.AuthorName = item.AuthorName;
-            response.CanEdit = context.IsEditable && (context.IsSetter || (context.IsContributor && item.AuthorUserId == actor.UserId && item.Placement == Placements.Extra));
+            bool ownExtra = item.AuthorUserId == actor.UserId && item.Placement == Placements.Extra;
+            response.CanEdit = context.IsEditable && (context.IsSetter || (context.IsContributor && (ownExtra || assignedToMe.Contains(item.QuestionId))));
 
             foreach (var part in parts.Where(p => p.QuestionVersionId == item.QuestionVersionId))
             {

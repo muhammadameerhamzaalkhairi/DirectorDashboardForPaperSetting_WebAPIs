@@ -205,6 +205,25 @@ public class SubmissionService
         }
 
         checklist.Items.AddRange(new[] { draft, deadline, marks, scored, topics, mapped, checks });
+
+        // * 8. No assigned question is still waiting to be written
+        // ? A frozen version was already submitted without open positions
+        if (version.FrozenAt == null && await _workspace.AssignmentsAvailableAsync())
+        {
+            var waiting = await _db.QuestionAssignments.AsNoTracking()
+                .Where(a => a.PaperId == version.PaperId && a.QuestionId == null && a.CancelledAt == null)
+                .OrderBy(a => a.SortOrder)
+                .Select(a => a.AssignedToUser.FullName)
+                .ToListAsync();
+            ChecklistItemResponse assigned = NewItem("assignments", "Assigned questions written");
+            foreach (string teacher in waiting)
+            {
+                assigned.Details.Add($"A question assigned to {teacher} has not been written yet.");
+            }
+
+            checklist.Items.Add(assigned);
+        }
+
         foreach (ChecklistItemResponse item in checklist.Items)
         {
             item.Passed = item.Details.Count == 0;

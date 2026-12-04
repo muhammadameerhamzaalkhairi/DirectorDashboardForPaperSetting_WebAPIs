@@ -86,6 +86,31 @@ public class PaperWorkspaceController : ControllerBase
         return Ok(await _workspace.SaveQuestionAsync(ActorContext.From(User), versionId, paperItemId, request));
     }
 
+    // * POST /api/paper-versions/{versionId}/question-assignments gives the next Full Paper position to a teacher (setter)
+    [HttpPost("api/paper-versions/{versionId:int:min(1)}/question-assignments")]
+    [ProducesResponseType<DraftChangeResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ErrorResponse>(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> AssignQuestion(int versionId, [FromBody] AssignQuestionRequest request)
+    {
+        return Ok(await _workspace.AssignQuestionAsync(ActorContext.From(User), versionId, null, request));
+    }
+
+    // * PUT /api/paper-versions/{versionId}/question-assignments/{assignmentId} changes the teacher (setter)
+    [HttpPut("api/paper-versions/{versionId:int:min(1)}/question-assignments/{assignmentId:int:min(1)}")]
+    [ProducesResponseType<DraftChangeResponse>(StatusCodes.Status200OK)]
+    public async Task<IActionResult> ChangeAssignment(int versionId, int assignmentId, [FromBody] AssignQuestionRequest request)
+    {
+        return Ok(await _workspace.AssignQuestionAsync(ActorContext.From(User), versionId, assignmentId, request));
+    }
+
+    // * DELETE /api/paper-versions/{versionId}/question-assignments/{assignmentId}?expectedRowVersion= (setter)
+    [HttpDelete("api/paper-versions/{versionId:int:min(1)}/question-assignments/{assignmentId:int:min(1)}")]
+    [ProducesResponseType<DraftChangeResponse>(StatusCodes.Status200OK)]
+    public async Task<IActionResult> CancelAssignment(int versionId, int assignmentId, [FromQuery] string expectedRowVersion)
+    {
+        return Ok(await _workspace.CancelAssignmentAsync(ActorContext.From(User), versionId, assignmentId, expectedRowVersion));
+    }
+
     // * PUT /api/paper-versions/{versionId}/items/{paperItemId}/placement moves between MAIN and EXTRA (setter)
     [HttpPut("api/paper-versions/{versionId:int:min(1)}/items/{paperItemId:int:min(1)}/placement")]
     [ProducesResponseType<DraftChangeResponse>(StatusCodes.Status200OK)]

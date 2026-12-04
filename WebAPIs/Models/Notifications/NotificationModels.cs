@@ -9,6 +9,7 @@ public static class NotificationEvents
     public const string DeadlineExtended = "DEADLINE_EXTENDED";
     public const string ChangesRequested = "CHANGES_REQUESTED";
     public const string Approved = "APPROVED";
+    public const string QuestionAssigned = "QUESTION_ASSIGNED";
 
     // ? A new comment, reply or question feedback; the frontend shows a popup for it
     public const string NewComment = "NEW_COMMENT";

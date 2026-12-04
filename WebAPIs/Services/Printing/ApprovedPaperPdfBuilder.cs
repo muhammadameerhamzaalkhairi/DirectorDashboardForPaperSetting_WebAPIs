@@ -134,7 +134,14 @@ public class ApprovedPaperPdfBuilder
             AddImages(section, question.Images.Where(i => i.PartId == null), 0.5);
 
             Dictionary<int, int> depth = new Dictionary<int, int>();
-            foreach (PrintPart part in question.Parts)
+            // ? A question without parts is stored as one part repeating the question; print it once
+            bool single = question.Parts.Count == 1 && question.Parts[0].Text.Trim() == question.Prompt.Trim();
+            if (single)
+            {
+                AddImages(section, question.Images.Where(i => i.PartId == question.Parts[0].PartId), 0.5);
+            }
+
+            foreach (PrintPart part in single ? new List<PrintPart>() : question.Parts)
             {
                 int level = part.ParentPartId != null && depth.TryGetValue(part.ParentPartId.Value, out int parentLevel) ? parentLevel + 1 : 1;
                 depth[part.PartId] = level;

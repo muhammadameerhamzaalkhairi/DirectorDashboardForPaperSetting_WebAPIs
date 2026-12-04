@@ -53,6 +53,20 @@ builder.Services.AddAuthorization(options =>
         .Build();
 });
 
+// * Browser access for the Flutter web app (used only in Development, see below)
+// ? Chrome runs the app on another localhost port, which counts as a different origin
+const string localWebAppPolicy = "LocalWebApp";
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy(localWebAppPolicy, policy =>
+    {
+        // ! Only pages served from this computer (localhost, 127.0.0.1)
+        policy.SetIsOriginAllowed(origin => Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri) && uri.IsLoopback)
+            .AllowAnyHeader()
+            .AllowAnyMethod();
+    });
+});
+
 // * Feature services
 builder.Services.AddScoped<AuthService>();
 
@@ -136,6 +150,13 @@ if (app.Environment.IsDevelopment())
 {
     // ? The OpenAPI document is public in Development so tools can read it
     app.MapOpenApi().AllowAnonymous();
+}
+
+// ! CORS is opened for local development only and must come before authentication,
+// ! because the browser's preflight request carries no session
+if (app.Environment.IsDevelopment())
+{
+    app.UseCors(localWebAppPolicy);
 }
 
 app.UseHttpsRedirection();

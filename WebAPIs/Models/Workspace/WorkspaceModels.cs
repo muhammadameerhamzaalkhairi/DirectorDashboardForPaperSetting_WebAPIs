@@ -82,6 +82,16 @@ public class SaveQuestionRequest : DraftChangeRequest
 
     [Required]
     public List<CloMappingRequest> CloMappings { get; set; } = new List<CloMappingRequest>();
+
+    // ? New questions only: the assigned teacher writes the question into its Full Paper position
+    public int? QuestionAssignmentId { get; set; }
+}
+
+// * POST and PUT question assignment bodies (setter)
+public class AssignQuestionRequest : DraftChangeRequest
+{
+    [Range(1, int.MaxValue, ErrorMessage = "Choose a teacher.")]
+    public int TeacherUserId { get; set; }
 }
 
 public class SaveInstructionsRequest : DraftChangeRequest
@@ -132,9 +142,33 @@ public class DraftChangeResponse
     public int? QuestionVersionId { get; set; }
 
     public int? AttachmentId { get; set; }
+
+    public int? QuestionAssignmentId { get; set; }
 }
 
 // ---------- Workspace ----------
+
+// * A Full Paper position waiting for another teacher's question
+public class QuestionAssignmentResponse
+{
+    public int QuestionAssignmentId { get; set; }
+
+    public int SortOrder { get; set; }
+
+    public int TeacherUserId { get; set; }
+
+    public string TeacherName { get; set; } = "";
+
+    // ? True when the signed-in teacher is the one asked to write it
+    public bool IsMine { get; set; }
+}
+
+public class AssignableTeacherResponse
+{
+    public int UserId { get; set; }
+
+    public string FullName { get; set; } = "";
+}
 
 public class WorkspacePartResponse
 {
@@ -281,6 +315,14 @@ public class PaperWorkspaceResponse
     public List<WorkspaceItemResponse> ExtraItems { get; set; } = new List<WorkspaceItemResponse>();
 
     public int TrashCount { get; set; }
+
+    // ? False until Database/002_QuestionAssignment.sql has been run on this database
+    public bool AssignmentsAvailable { get; set; }
+
+    public List<QuestionAssignmentResponse> Assignments { get; set; } = new List<QuestionAssignmentResponse>();
+
+    // ? Filled for the setter of an editable draft: the other teachers of the course
+    public List<AssignableTeacherResponse> AssignableTeachers { get; set; } = new List<AssignableTeacherResponse>();
 }
 
 public class TrashItemResponse
