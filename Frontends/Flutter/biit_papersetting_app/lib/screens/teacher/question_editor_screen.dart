@@ -2,8 +2,12 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../models/app_notification.dart';
+import '../../models/review.dart';
 import '../../models/workspace.dart';
 import '../../services/api_exception.dart';
+import '../../services/auth_service.dart';
+import '../../services/review_service.dart';
 import '../../services/workspace_service.dart';
 import '../../theme/app_dimensions.dart';
 import '../../widgets/shared/app_banner.dart';
@@ -11,6 +15,7 @@ import '../../widgets/shared/app_button.dart';
 import '../../widgets/shared/app_dropdown.dart';
 import '../../widgets/shared/circle_icon_button.dart';
 import '../../widgets/shared/clo_multi_select.dart';
+import '../../widgets/shared/comment_widgets.dart';
 import '../../widgets/shared/confirm_dialog.dart';
 import '../../widgets/shared/editor_toolbar.dart';
 import '../../widgets/shared/footer_bar.dart';
@@ -45,6 +50,7 @@ class _NewImage {
 class QuestionEditorScreen extends StatefulWidget {
   const QuestionEditorScreen({
     super.key,
+    required this.auth,
     required this.service,
     required this.workspace,
     required this.placement,
@@ -52,6 +58,8 @@ class QuestionEditorScreen extends StatefulWidget {
     this.assignmentId,
   });
 
+  // Reads the Director's comments and delivers new ones live.
+  final AuthService auth;
   final WorkspaceService service;
   final Workspace workspace;
   // "MAIN" or "EXTRA"; only used for a new question.
@@ -84,6 +92,12 @@ class _QuestionEditorScreenState extends State<QuestionEditorScreen> {
   final List<PartForm> _dropped = [];
 
   int _tab = 0;
+
+  // Review comments on this question (only a saved question has any).
+  late final ReviewService _reviews;
+  List<FeedbackComment> _comments = [];
+  bool _commentsLoading = false;
+  String? _commentsError;
   bool _saving = false;
   bool _conflict = false;
   String? _error;
@@ -93,6 +107,9 @@ class _QuestionEditorScreenState extends State<QuestionEditorScreen> {
   void initState() {
     super.initState();
     _store = ImageStore(widget.service);
+    _reviews = ReviewService(client: widget.auth.client);
+    widget.auth.live.addReceivedListener(_onLive);
+    widget.auth.live.addReconnectedListener(_loadComments);
     _rowVersion = widget.workspace.rowVersion;
     final WorkspaceItem? item = widget.item;
     if (item == null) {
@@ -103,17 +120,131 @@ class _QuestionEditorScreenState extends State<QuestionEditorScreen> {
       _questionVersionId = item.questionVersionId;
       _saved = item.attachments;
       _loadImages();
+      _loadComments();
     }
     _opened = _form.snapshot();
   }
 
   @override
   void dispose() {
+    widget.auth.live.removeReceivedListener(_onLive);
+    widget.auth.live.removeReconnectedListener(_loadComments);
     _form.dispose();
     for (final PartForm part in _dropped) {
       part.dispose();
     }
     super.dispose();
+  }
+
+  // A new comment pushed by the server refreshes this tab.
+  void _onLive(AppNotification item) {
+    if (item.eventType == 'NEW_COMMENT') {
+      _loadComments();
+    }
+  }
+
+  Future<void> _loadComments() async {
+    final int? itemId = _itemId;
+    if (itemId == null) {
+      return;
+    }
+    setState(() {
+      _commentsLoading = true;
+      _commentsError = null;
+    });
+    try {
+      final List<FeedbackComment> all = await _reviews.comments(
+        widget.workspace.paperVersionId,
+      );
+      final List<FeedbackComment> mine = [];
+      for (final FeedbackComment comment in all) {
+        if (comment.paperItemId == itemId) {
+          mine.add(comment);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _comments = mine;
+          _commentsLoading = false;
+        });
+      }
+    } on ApiException catch (error) {
+      if (mounted) {
+        setState(() {
+          _commentsError = error.message;
+          _commentsLoading = false;
+        });
+      }
+    }
+  }
+
+  // "OK" on feedback tells the Director it was read.
+  Future<void> _acknowledge(FeedbackComment comment) async {
+    try {
+      await _reviews.resolve(
+        widget.workspace.paperVersionId,
+        comment.commentId,
+      );
+      await _loadComments();
+    } on ApiException catch (error) {
+      if (mounted) {
+        setState(() {
+          _commentsError = error.message;
+        });
+      }
+    }
+  }
+
+  // The Comments tab: Director feedback on this question.
+  List<Widget> _commentsTab() {
+    if (_itemId == null) {
+      return const [
+        EmptyState(
+          icon: Icons.chat_bubble_outline,
+          title: 'Comments',
+          message: 'Save this question to receive review comments on it.',
+        ),
+      ];
+    }
+    final String? failure = _commentsError;
+    if (failure != null) {
+      return [ErrorState(message: failure, onRetry: _loadComments)];
+    }
+    if (_commentsLoading && _comments.isEmpty) {
+      return const [LoadingView()];
+    }
+    if (_comments.isEmpty) {
+      return const [
+        EmptyState(
+          icon: Icons.chat_bubble_outline,
+          title: 'No comments',
+          message: 'Comments from the Director on this question appear here.',
+        ),
+      ];
+    }
+    final int? myId = widget.auth.session.info?.userId;
+    final List<Widget> tiles = [];
+    for (final FeedbackComment comment in _comments) {
+      VoidCallback? acknowledge;
+      if (!comment.isResolved && comment.authorUserId != myId) {
+        acknowledge = () {
+          _acknowledge(comment);
+        };
+      }
+      String when = 'Resolved';
+      if (!comment.isResolved) {
+        when = 'Open';
+      }
+      tiles.add(
+        CommentTile(
+          author: comment.authorName,
+          roleAndTime: when,
+          text: comment.text,
+          onAcknowledge: acknowledge,
+        ),
+      );
+    }
+    return tiles;
   }
 
   Future<void> _loadImages() async {
@@ -686,13 +817,7 @@ class _QuestionEditorScreenState extends State<QuestionEditorScreen> {
         ),
       );
     }
-    List<Widget> content = const [
-      EmptyState(
-        icon: Icons.chat_bubble_outline,
-        title: 'Comments',
-        message: 'Review comments are not connected yet.',
-      ),
-    ];
+    List<Widget> content = _commentsTab();
     if (_tab == 0) {
       content = _questionTab();
     }

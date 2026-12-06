@@ -17,6 +17,7 @@ import '../../widgets/shared/profile_view.dart';
 import '../../widgets/shared/profile_widgets.dart';
 import '../../widgets/shared/state_views.dart';
 import 'account_actions.dart';
+import 'notifications_screen.dart';
 import 'edit_profile_screen.dart';
 
 // The Profile tab. showSessionSettings adds the Data Cell row.
@@ -26,11 +27,14 @@ class ProfileTab extends StatefulWidget {
     required this.auth,
     this.showSessionSettings = false,
     this.title = 'Profile',
+    this.extraMenu = const [],
   });
 
   final AuthService auth;
   final bool showSessionSettings;
   final String title;
+  // More rows under Notifications, such as the Director's Role Handover.
+  final List<MenuTile> extraMenu;
 
   @override
   State<ProfileTab> createState() {
@@ -168,10 +172,7 @@ class _ProfileTabState extends State<ProfileTab> {
         icon: Icons.notifications_none,
         label: 'Notifications',
         onTap: () {
-          showAppSnackBar(
-            context,
-            'The notification list is not connected yet.',
-          );
+          openNotifications(Navigator.of(context), widget.auth);
         },
       ),
     ];
@@ -184,6 +185,8 @@ class _ProfileTabState extends State<ProfileTab> {
         ),
       );
     }
+
+    menu.addAll(widget.extraMenu);
 
     return ProfileView(
       name: profile.fullName,

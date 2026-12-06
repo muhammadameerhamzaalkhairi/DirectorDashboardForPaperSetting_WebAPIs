@@ -32,10 +32,6 @@ class FakeApi {
     return MockClient((http.Request request) async {
       lastSessionHeader = request.headers['X-Session-Id'];
       final String path = request.url.path;
-      if (path == '/api/profile') {
-        // The role pages behind the switch are tested elsewhere.
-        return answer(404, {'message': 'Not part of this test.'});
-      }
       if (path == '/api/auth/login') {
         final Map<String, dynamic> body =
             jsonDecode(request.body) as Map<String, dynamic>;
@@ -55,6 +51,10 @@ class FakeApi {
           'code': 'SIGN_IN_REQUIRED',
           'message': 'Sign in to continue.',
         });
+      }
+      if (path == '/api/profile') {
+        // The role pages behind the switch are tested elsewhere.
+        return answer(404, {'message': 'Not part of this test.'});
       }
       if (path == '/api/auth/switch-role') {
         return answer(200, sessionJson(2));
@@ -84,6 +84,14 @@ Future<void> signIn(WidgetTester tester, String password) async {
   await tester.enterText(find.byType(TextFormField).first, 'name@example.com');
   await tester.enterText(find.byType(TextFormField).last, password);
   await press(tester, 'Sign in');
+}
+
+// Opens the "More options" menu of the Profile tab.
+Future<void> openProfileMenu(WidgetTester tester) async {
+  await tester.tap(find.text('Profile'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byTooltip('More options'));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -133,11 +141,15 @@ void main() {
     final FakeApi api = FakeApi();
     await tester.pumpWidget(BiitApp(httpClient: api.client()));
     await signIn(tester, 'right');
-    expect(find.text('Switch to Teacher'), findsOneWidget);
+    // The Director shell has a Courses tab; the Teacher shell has not.
+    expect(find.text('Courses'), findsOneWidget);
 
-    await press(tester, 'Switch to Teacher');
+    await openProfileMenu(tester);
+    expect(find.text('Switch to Teacher'), findsOneWidget);
+    await tester.tap(find.text('Switch to Teacher'));
+    await tester.pumpAndSettle();
     expect(api.lastSessionHeader, 'sample-session');
-    // The Teacher shell has its own bottom bar.
+    expect(find.text('Courses'), findsNothing);
     expect(find.text('Archived'), findsOneWidget);
   });
 
@@ -145,8 +157,10 @@ void main() {
     await tester.pumpWidget(BiitApp(httpClient: FakeApi().client()));
     await signIn(tester, 'right');
 
-    // The first press opens the question, the second confirms it.
-    await press(tester, 'Sign out');
+    await openProfileMenu(tester);
+    await tester.tap(find.text('Log out'));
+    await tester.pumpAndSettle();
+    // The question asks again before the session ends.
     await press(tester, 'Sign out');
     expect(find.text('WELCOME BACK'), findsOneWidget);
   });
@@ -156,9 +170,64 @@ void main() {
     await tester.pumpWidget(BiitApp(httpClient: api.client()));
     await signIn(tester, 'right');
 
+    // Opening Profile asks the server, which has forgotten the session.
     api.ended = true;
-    await press(tester, 'Check session');
+    await tester.tap(find.text('Profile'));
+    await tester.pumpAndSettle();
     expect(find.text('WELCOME BACK'), findsOneWidget);
     expect(find.text('Sign in to continue.'), findsOneWidget);
+  });
+
+  testWidgets('An HOD who is also a Teacher chooses a role after sign-in', (
+    WidgetTester tester,
+  ) async {
+    final List<Map<String, dynamic>> roles = [
+      {'userRoleId': 1, 'roleCode': 'TEACHER', 'departmentId': 1},
+      {'userRoleId': 2, 'roleCode': 'HOD', 'departmentId': 1},
+    ];
+    // The server starts this user on the Teacher role, as in the real data.
+    Map<String, dynamic> user(int active) {
+      return {
+        'userId': 5,
+        'fullName': 'Sample HOD',
+        'email': 'name@example.com',
+        'activeRole': roles[active],
+        'roles': roles,
+      };
+    }
+
+    final List<String> switched = [];
+    final MockClient client = MockClient((http.Request request) async {
+      final String path = request.url.path;
+      if (path == '/api/auth/login') {
+        return http.Response(
+          jsonEncode({'sessionId': 's', 'session': user(0)}),
+          200,
+        );
+      }
+      if (path == '/api/auth/switch-role') {
+        final Map<String, dynamic> body =
+            jsonDecode(request.body) as Map<String, dynamic>;
+        switched.add('${body['userRoleId']}');
+        return http.Response(jsonEncode(user(1)), 200);
+      }
+      // The dashboards behind the choice are tested elsewhere.
+      return http.Response(
+        jsonEncode({'message': 'Not part of this test.'}),
+        404,
+      );
+    });
+    await tester.pumpWidget(BiitApp(httpClient: client));
+    await signIn(tester, 'right');
+
+    expect(find.text('Choose your role'), findsOneWidget);
+    expect(find.text('Access the HOD Dashboard.'), findsOneWidget);
+    expect(find.text('Access the Teacher Dashboard.'), findsOneWidget);
+    expect(switched, isEmpty);
+
+    await tester.tap(find.text('HOD'));
+    await tester.pumpAndSettle();
+    expect(switched, ['2']);
+    expect(find.text('Choose your role'), findsNothing);
   });
 }

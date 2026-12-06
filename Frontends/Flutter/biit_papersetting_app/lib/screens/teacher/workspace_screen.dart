@@ -366,6 +366,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       MaterialPageRoute<EditorOutcome>(
         builder: (BuildContext pageContext) {
           return QuestionEditorScreen(
+            auth: widget.auth,
             service: _service,
             workspace: workspace,
             item: item,
@@ -757,6 +758,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       );
       return;
     }
+    // The "copied" message would cover the Paste button of the preview.
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     final bool? pasted = await Navigator.push<bool>(
       context,
       MaterialPageRoute<bool>(
@@ -800,6 +803,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   // ---------- Submission ----------
 
   Future<void> _openSimilarity(Workspace workspace) async {
+    // Questions are shown by position, not by their stored sort order.
+    final Map<int, int> numbers = {};
+    for (int index = 0; index < workspace.mainItems.length; index++) {
+      numbers[workspace.mainItems[index].paperItemId] = index + 1;
+    }
     await showAppSheet<void>(
       context,
       SimilarityPanel(
@@ -808,6 +816,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         teacher: TeacherService(client: widget.auth.client),
         exam: widget.exam,
         versionId: workspace.paperVersionId,
+        numbers: numbers,
       ),
     );
     if (mounted) {

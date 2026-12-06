@@ -37,6 +37,8 @@ class ReviewQuestionCard extends StatelessWidget {
     this.onSendComment,
     this.busy = false,
     this.errorText,
+    this.media,
+    this.feedback = const [],
   });
 
   final String numberLabel;
@@ -58,6 +60,10 @@ class ReviewQuestionCard extends StatelessWidget {
   final VoidCallback? onSendComment;
   final bool busy;
   final String? errorText;
+  // The question's images, shown under its text.
+  final Widget? media;
+  // Feedback already written on this question.
+  final List<Widget> feedback;
 
   @override
   Widget build(BuildContext context) {
@@ -117,8 +123,14 @@ class ReviewQuestionCard extends StatelessWidget {
     } else {
       column.add(content);
     }
+    final Widget? attached = media;
+    if (attached != null) {
+      column.add(const SizedBox(height: AppSpacing.md));
+      column.add(attached);
+    }
     column.add(const SizedBox(height: AppSpacing.xs));
     column.add(Text('Created By: $createdBy', style: AppTextStyles.caption));
+    column.addAll(feedback);
 
     if (mode == ReviewCardMode.editing) {
       column.add(const SizedBox(height: AppSpacing.md));

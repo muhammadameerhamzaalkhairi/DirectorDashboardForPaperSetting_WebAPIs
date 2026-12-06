@@ -7,10 +7,17 @@ import '../../models/handover_paper.dart';
 import '../../models/user_profile.dart';
 import '../../services/api_exception.dart';
 import '../../services/auth_service.dart';
+import '../../models/review.dart';
 import '../../services/dashboard_service.dart';
+import '../../services/delegation_service.dart';
+import '../../services/print_service.dart';
 import '../../services/profile_service.dart';
 import '../../theme/app_dimensions.dart';
+import '../../widgets/data_cell/receipt_sheet.dart';
+import '../../widgets/shared/app_dropdown.dart';
 import '../../widgets/shared/app_snack_bar.dart';
+import '../../widgets/shared/bottom_sheet_frame.dart';
+import '../../widgets/shared/result_dialog.dart';
 import '../../widgets/shared/app_text_field.dart';
 import '../../widgets/shared/card_action_row.dart';
 import '../../widgets/shared/course_card.dart';
@@ -19,7 +26,9 @@ import '../../widgets/shared/headers.dart';
 import '../../widgets/shared/session_hero_card.dart';
 import '../../widgets/shared/state_views.dart';
 import '../../widgets/shared/status_badge.dart';
+import '../../models/app_notification.dart';
 import '../shared/account_actions.dart';
+import '../shared/notifications_screen.dart';
 
 // Data Cell home: current session, receipt progress and the approved papers.
 // "Submitted" means Data Cell has received the sealed printed packet.
@@ -65,8 +74,46 @@ class _DataCellHomeTabState extends State<DataCellHomeTab> {
   void initState() {
     super.initState();
     _dashboard = DashboardService(client: widget.auth.client);
+    // The bell turns red at once when a notification arrives.
+    widget.auth.live.addReceivedListener(_onLive);
+    widget.auth.live.addReconnectedListener(_refreshUnread);
     _profiles = ProfileService(client: widget.auth.client);
     _load();
+  }
+
+  @override
+  void dispose() {
+    widget.auth.live.removeReceivedListener(_onLive);
+    widget.auth.live.removeReconnectedListener(_refreshUnread);
+    super.dispose();
+  }
+
+  void _onLive(AppNotification item) {
+    if (mounted) {
+      setState(() {
+        _unread = _unread + 1;
+      });
+    }
+  }
+
+  // After a reconnect the server count is the truth: messages may have come
+  // while the connection was down.
+  Future<void> _refreshUnread() async {
+    try {
+      final int unread = await _dashboard.unreadNotifications();
+      if (mounted) {
+        setState(() {
+          _unread = unread;
+        });
+      }
+    } on ApiException {
+      // The next full load tries again.
+    }
+  }
+
+  Future<void> _openNotifications() async {
+    await openNotifications(Navigator.of(context), widget.auth);
+    await _refreshUnread();
   }
 
   Future<void> _load() async {
@@ -111,15 +158,71 @@ class _DataCellHomeTabState extends State<DataCellHomeTab> {
     );
   }
 
-  void _openNotifications() {
-    showAppSnackBar(context, 'The notification list is not connected yet.');
-  }
-
-  void _recordReceipt() {
-    showAppSnackBar(
-      context,
-      'Recording the sealed packet is not connected yet.',
+  // Asks who delivered the sealed packet, records it, then shows the result.
+  Future<void> _recordReceipt(HandoverPaper paper) async {
+    final DelegationService people = DelegationService(
+      client: widget.auth.client,
     );
+    final PrintService print = PrintService(client: widget.auth.client);
+    final List<DropdownOption<int>> options = [];
+    try {
+      for (final StaffMember person in await people.staff()) {
+        options.add(DropdownOption<int>(person.userId, person.fullName));
+      }
+    } on ApiException catch (error) {
+      if (mounted) {
+        showAppSnackBar(context, error.message, isError: true);
+      }
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
+    final bool? saved = await showAppSheet<bool>(
+      context,
+      ReceiptSheet(
+        courseLine: '${paper.courseCode} ${paper.courseTitle ?? ''}'.trim(),
+        examLine: '${paper.examType} Exam',
+        setterUserId: paper.setterUserId,
+        people: options,
+        onConfirm: (int? deliveredBy, String remarks) async {
+          try {
+            await print.recordReceipt(
+              paper.paperId,
+              deliveredByUserId: deliveredBy,
+              remarks: remarks,
+            );
+            return null;
+          } on ApiException catch (error) {
+            return error.message;
+          }
+        },
+      ),
+    );
+    if (saved != true || !mounted) {
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return ResultDialog(
+          title: 'Paper Received!',
+          message: 'The sealed packet was recorded.',
+          summaryTitle: 'Receipt Summary',
+          rows: [
+            SummaryRow('Course', paper.courseCode),
+            SummaryRow('Exam', '${paper.examType} Exam'),
+          ],
+          primaryLabel: 'Done',
+          onPrimary: () {
+            Navigator.pop(dialogContext);
+          },
+        );
+      },
+    );
+    if (mounted) {
+      await _load();
+    }
   }
 
   // The papers that match the search text and the selected chip.
@@ -155,7 +258,9 @@ class _DataCellHomeTabState extends State<DataCellHomeTab> {
     String detailLabel = 'Setter';
     Widget? actions = CardActionRow(
       actions: [
-        CardAction('Submit', _recordReceipt, icon: Icons.check_circle_outline),
+        CardAction('Submit', () {
+          _recordReceipt(paper);
+        }, icon: Icons.check_circle_outline),
       ],
     );
     if (paper.received) {

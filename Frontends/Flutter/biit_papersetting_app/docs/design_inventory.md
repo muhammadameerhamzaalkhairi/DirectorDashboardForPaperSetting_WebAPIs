@@ -117,7 +117,7 @@ Files are in `lib/widgets/<folder>/<file>.dart`. Acting Director reuses the Dire
 | ConfirmDialog | `confirm_dialog` | green / red; required comment; busy; error | review, delete, publish, handover |
 | ResultDialog, SummaryList | `result_dialog` | summary rows, one or two buttons | import, submission, receipt |
 | ProfileCard, EditablePhoto, MenuTile | `profile_widgets` | photo or initials; uploading | profiles |
-| NotificationTile, NotificationGroupHeading | `notification_tile` | unread, read, group | notifications |
+| NotificationTile, NotificationGroupHeading | `notification_tile` | unread, read, group; used by the Notifications screen with live items | notifications |
 | PersonRow | `person_row` | badge, action, framed or plain | courses, course details |
 | QuestionContent | `question_content` | parts, marks and CLO, difficulty, similarity note | teacher and review cards |
 | GripHandle | `grip_handle` | drag up/down or left/right | reordering |
@@ -182,8 +182,9 @@ Files are in `lib/widgets/<folder>/<file>.dart`. Acting Director reuses the Dire
 | CoverageSheet | `coverage_sheet` | search, all sections, tri-state, locked, section state line | Topics |
 | CloManagerSheet | `clo_manager_sheet` | add, edit, save; delete only unsaved (gap 3); proposal tick boxes; confirmed wording frozen | CLO |
 | CourseDetailsSheet | `course_details_sheet` | three tabs, drafting readiness, empty states; no reminder button for teachers (gap 8) | course info |
-| SimilaritySheet | `similarity_sheet` | calculating, error, no matches | workspace, review |
-| SubmissionChecklistSheet | `submission_checklist_sheet` | passed, failed, stale (not drawn in Figma) | Proceed to Decision |
+| SimilaritySheet | `similarity_sheet` | calculating, error, no matches, Exact / Similar wording switch, teachers list, per-match sentences | workspace, review |
+| SubmissionChecklistSheet | `submission_checklist_sheet` | loading, passed, failed, stale, refusal message, Similarity Report button | Proceed to Decision |
+| ArchiveSourceCard, PasteQuestionCard, PasteImpactCard | `archive_widgets` | past paper row; copied question (edit, remove, problems); marks impact with instructions tick box | Past Papers sheet, Paste Preview |
 
 ### Director and Acting Director (`director`)
 
@@ -191,6 +192,8 @@ Files are in `lib/widgets/<folder>/<file>.dart`. Acting Director reuses the Dire
 | --- | --- | --- | --- |
 | ReviewQuestionCard, ReviewActionBar | `review_question_card` | view, editing, commenting; disabled actions | review sheet |
 | CourseTeachersCard | `course_teachers_card` | shown / hidden, no teachers | Courses |
+| ReceiptSheet | `receipt_sheet` (data_cell) | delivered-by (setter preselected), remarks, busy, error | Data Cell Submit |
+| ReviewPanel (screen file `review_panel`), ArchivedPapersTab (`screens/shared/archived_tab`) | screens | review sheet with comment/edit/approve/request changes; archived list | Director home, Teacher Archived |
 | NoHandoverCard, ActiveHandoverCard, HandoverHistoryRow | `handover_widgets` | none, active, history | Role Handover |
 | HandoverFormSheet | `handover_form_sheet` | date rule, busy, error | Role Handover |
 
@@ -206,7 +209,7 @@ These were checked against the current API controllers and models.
 | 4 | Assigning one question is built (`question_assignment_proposal.md`) but the main database still needs `002_QuestionAssignment.sql`. Chips cannot be dragged while a question is assigned and unwritten | Step 13 |
 | 5 | Session Settings (Year + Session): the current exam changes only through datesheet **Confirm & Set Current**. Decided: the dialog is read-only | Steps 7 and 10 |
 | 6 | HOD CLO Rules "Approved / Request Changes": the API saves the HOD's CLO selection; there is no request-changes action. Decided: "Request Changes" lets the HOD choose and save the CLOs; nothing goes back to the teacher, and the screen says so | Step 11 |
-| 7 | Archived Papers tab lists all papers: the archive API works only from an open draft | Steps 14 and 15 |
+| 7 | Archived Papers tab lists all papers: the archive API works only from an open draft. Resolved (Option 1): the tab shows past approved papers of courses that have a draft, with session/exam filters and search; no Rejected filter or teacher search | Steps 14 and 15 |
 | 8 | "Send Reminder" for unmarked topics: paper reminders are Director only. Decided: hidden for teachers | Step 12 |
 | 9 | Edit Profile: the API saves only name, phone and photo. Decided: email, department and designation are shown locked | Step 7 |
 | 10 | The API creates PDFs only for approved papers. Decided: Preview is a read-only list of the Full Paper, labelled as a draft | Step 13 |
@@ -227,3 +230,11 @@ These were checked against the current API controllers and models.
 | 25 | Images are attached to the whole question. A part that already has an image keeps it, and then parts cannot be added, removed or reordered | Step 13 |
 
 Each gap needs your choice: leave the control out, show it disabled, or request a backend change.
+| 23 | Step 15: the Director's Archived tab reuses the same approved-papers list (no Rejected filter, no teacher search) | Step 15 |
+| 24 | Step 15: an Acting Director cannot list all courses (planning list is role-filtered), so Home shows only the review queue and Courses shows their own courses | Step 15 |
+| 25 | Step 15: no API for the Director to delete or reorder questions in review; only comment and edit (edit asks for a reason and starts a new revision needing fresh CLO checks) | Step 15 |
+| 26 | Step 15: HOD review is still a placeholder; EXIT of the Acting Director is on the Home tab header only | Step 15 |
+| 27 | Step 16: the API lets only the setter, the department's HOD and the Director (or Acting Director) open the approved PDF; Data Cell cannot, so Data Cell only records receipt. "View PDF" is on Director and setter Teacher cards; HOD and Acting Director have no entry yet | Step 16 |
+| 28 | Step 16: Print and Download in the PDF viewer stay disabled (no browser download or print hook without extra packages) | Step 16 |
+| 29 | Step 17: live notifications use SignalR with the session id as token. Sessions live in server memory, so a server restart ends them: the app returns to Login with the server's message. Reconnect after a short network break re-reads the unread count and list | Step 17 |
+| 30 | Step 17: the Comments tab (teacher editor) lists Director comments and "OK" resolves them; replies are not offered (no reply parameter in the comment API) and the tab is reachable only while the paper is editable | Step 17 |

@@ -20,6 +20,7 @@ class SimilarityPanel extends StatefulWidget {
     required this.teacher,
     required this.exam,
     required this.versionId,
+    required this.numbers,
     this.pollEvery = const Duration(seconds: 2),
   });
 
@@ -28,6 +29,8 @@ class SimilarityPanel extends StatefulWidget {
   final TeacherService teacher;
   final CourseExam exam;
   final int versionId;
+  // The position each question has in the Full Paper, by paper item.
+  final Map<int, int> numbers;
   // How often a "similar wording" check is read until it is finished.
   final Duration pollEvery;
 
@@ -144,11 +147,14 @@ class _SimilarityPanelState extends State<SimilarityPanel> {
       if (match.sourceVersionId != source.sourceVersionId) {
         continue;
       }
-      final String number = 'Q${match.currentNumber}';
+      final int position =
+          widget.numbers[match.currentItemId] ?? match.currentNumber;
+      final String number = 'Q$position';
       if (!numbers.contains(number)) {
         numbers.add(number);
       }
-      details.add('${match.summary}\nPast question: ${match.sourceQuestion}');
+      final String sentence = match.sentence(position, report.mode == 'EXACT');
+      details.add('$sentence\nPast question: ${match.sourceQuestion}');
     }
     return SimilarityMatch(
       courseCode: widget.exam.courseCode,

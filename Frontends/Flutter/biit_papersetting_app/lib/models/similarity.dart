@@ -34,6 +34,7 @@ class QuestionMatch {
     required this.sourceExamType,
     required this.sourceNumber,
     required this.sourceQuestion,
+    required this.percent,
     required this.summary,
   });
 
@@ -44,8 +45,21 @@ class QuestionMatch {
   final String sourceExamType;
   final int sourceNumber;
   final String sourceQuestion;
+  final double percent;
   // For example "Q3 is 78% similar to Q5 from Fall 2025 Mid."
   final String summary;
+
+  // The sentence of the report. The paper shows its questions by position,
+  // so the caller gives the number the setter sees.
+  String sentence(int number, bool exact) {
+    final String from =
+        'Q$sourceNumber from $sourceSessionName $sourceExamType';
+    if (exact) {
+      return 'Q$number is an exact match of $from.';
+    }
+    final String score = percent.toStringAsFixed(percent % 1 == 0 ? 0 : 1);
+    return 'Q$number is $score% similar to $from.';
+  }
 
   // The note under a workspace question.
   String get note {
@@ -62,6 +76,7 @@ class QuestionMatch {
       sourceExamType: json['sourceExamType'] as String,
       sourceNumber: json['sourceQuestionNumber'] as int,
       sourceQuestion: json['sourceQuestion'] as String,
+      percent: (json['similarityPercent'] as num).toDouble(),
       summary: json['summary'] as String,
     );
   }

@@ -29,6 +29,8 @@ class FakeWorkspaceApi {
   final List<Map<String, dynamic>> main = [];
   bool available = true;
   final List<Map<String, dynamic>> assignments = [];
+  // Director comments returned for the paper version.
+  final List<Map<String, dynamic>> comments = [];
 
   Map<String, dynamic> assignment(int order, {bool mine = false}) {
     return {
@@ -122,6 +124,9 @@ class FakeWorkspaceApi {
                 ]
               : <dynamic>[],
         });
+      }
+      if (path == '/api/paper-versions/20/comments') {
+        return answer(comments);
       }
       return answer({'message': 'Not found.'}, 404);
     }
@@ -335,6 +340,43 @@ void main() {
     await press(tester, find.text('Save Changes'));
     expect(api.writes.last, contains('"expectedRowVersion":"AAAAAAAAB/I="'));
     expect(api.writes.last, contains('Define variance.'));
+  });
+
+  testWidgets('the Comments tab shows Director feedback and OK resolves it', (
+    WidgetTester tester,
+  ) async {
+    final FakeWorkspaceApi api = FakeWorkspaceApi();
+    api.main.add(api.question(1, 'Define bias.', 10));
+    api.comments.add({
+      'commentId': 9,
+      'paperItemId': 1,
+      'text': 'Define the term.',
+      'authorName': 'Prof. Director',
+      'authorUserId': 2,
+      'createdAtUtc': '2026-12-06T10:00:00Z',
+      'resolvedAtUtc': null,
+      'replies': <dynamic>[],
+    });
+    api.comments.add({
+      'commentId': 10,
+      'paperItemId': 2,
+      'text': 'About another question.',
+      'authorName': 'Prof. Director',
+      'authorUserId': 2,
+      'createdAtUtc': '2026-12-06T10:00:00Z',
+      'resolvedAtUtc': null,
+      'replies': <dynamic>[],
+    });
+    await show(tester, api);
+    await press(tester, find.byTooltip('Edit'));
+    await press(tester, find.text('Comments'));
+    expect(find.text('Define the term.'), findsOneWidget);
+    expect(find.text('About another question.'), findsNothing);
+    await press(tester, find.text('OK'));
+    expect(
+      api.writes.last,
+      contains('POST /api/paper-versions/20/comments/9/resolve'),
+    );
   });
 
   testWidgets('removing a question offers Extras and sends the row version', (

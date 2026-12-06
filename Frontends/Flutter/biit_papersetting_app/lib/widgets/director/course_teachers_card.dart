@@ -22,7 +22,8 @@ class CourseTeachersCard extends StatelessWidget {
 
   final String code;
   final String title;
-  final int teacherCount;
+  // Null until the teachers have been loaded.
+  final int? teacherCount;
   final bool expanded;
   final VoidCallback onToggle;
   // Names shown when expanded.
@@ -30,9 +31,13 @@ class CourseTeachersCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    String countLabel = '$teacherCount teachers';
-    if (teacherCount == 1) {
-      countLabel = '1 teacher';
+    String countLabel = 'Tap Show to see the teachers';
+    final int? count = teacherCount;
+    if (count != null) {
+      countLabel = '$count teachers';
+      if (count == 1) {
+        countLabel = '1 teacher';
+      }
     }
     String toggle = 'Show';
     IconData arrow = Icons.keyboard_arrow_down;

@@ -1,11 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/auth_service.dart';
-import '../../widgets/shared/headers.dart';
 import '../../widgets/shared/role_bottom_nav.dart';
 import '../../widgets/shared/role_shell.dart';
-import '../../widgets/shared/state_views.dart';
 import '../shared/profile_tab.dart';
+import '../shared/archived_tab.dart';
 import 'teacher_home_tab.dart';
 
 // The Teacher shell: Home, Archived and Profile above the bottom bar.
@@ -43,19 +42,7 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
       },
     );
     if (_tab == _archivedTab) {
-      body = const Column(
-        children: [
-          ScreenHeader(title: 'Archived Papers', showLogo: true),
-          Expanded(
-            child: Center(
-              child: EmptyState(
-                title: 'Not connected yet',
-                message: 'Archived papers arrive in a later step.',
-              ),
-            ),
-          ),
-        ],
-      );
+      body = ArchivedPapersTab(auth: widget.auth);
     }
     if (_tab == _profileTab) {
       body = ProfileTab(auth: widget.auth, title: 'Faculty Profile');

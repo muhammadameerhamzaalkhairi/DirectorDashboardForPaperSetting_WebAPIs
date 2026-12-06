@@ -63,7 +63,7 @@ class _LoginScreenState extends State<LoginScreen> {
       if (!mounted) {
         return;
       }
-      openHome(context, widget.auth, info);
+      openAfterSignIn(context, widget.auth, info);
     } on ApiException catch (error) {
       if (!mounted) {
         return;

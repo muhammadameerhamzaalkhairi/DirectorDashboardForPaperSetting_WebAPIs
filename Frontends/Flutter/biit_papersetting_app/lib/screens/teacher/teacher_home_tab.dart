@@ -4,10 +4,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/course_exam.dart';
 import '../../models/current_exam.dart';
+import '../../models/review.dart';
 import '../../models/user_profile.dart';
 import '../../services/api_exception.dart';
 import '../../services/auth_service.dart';
 import '../../services/dashboard_service.dart';
+import '../../services/delegation_service.dart';
 import '../../services/planning_service.dart';
 import '../../services/profile_service.dart';
 import '../../theme/app_dimensions.dart';
@@ -21,7 +23,11 @@ import '../../widgets/shared/overflow_menu.dart';
 import '../../widgets/shared/session_hero_card.dart';
 import '../../widgets/shared/state_views.dart';
 import '../../widgets/shared/status_badge.dart';
+import '../../models/app_notification.dart';
 import '../shared/account_actions.dart';
+import '../shared/notifications_screen.dart';
+import '../director/director_home_screen.dart';
+import '../shared/approved_pdf_screen.dart';
 import 'teacher_clo_panel.dart';
 import 'teacher_coverage_panel.dart';
 import 'teacher_details_panel.dart';
@@ -97,6 +103,8 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
   // Only the exams of the current exam cycle.
   List<CourseExam> _exams = [];
   int _unread = 0;
+  // True while a handover gives this teacher the Director's authority.
+  bool _acting = false;
 
   int _filter = _all;
   int? _expandedExamId;
@@ -105,6 +113,9 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
   void initState() {
     super.initState();
     _dashboard = DashboardService(client: widget.auth.client);
+    // The bell turns red at once when a notification arrives.
+    widget.auth.live.addReceivedListener(_onLive);
+    widget.auth.live.addReconnectedListener(_refreshUnread);
     _profiles = ProfileService(client: widget.auth.client);
     _planning = PlanningService(client: widget.auth.client);
     _load();
@@ -120,6 +131,74 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
     return current;
   }
 
+  // Whether a handover currently gives this teacher Director authority. A
+  // failed check only hides the Acting Director button.
+  Future<bool> _hasHandover() async {
+    try {
+      final Delegation? active = await DelegationService(
+        client: widget.auth.client,
+      ).activeForMe();
+      return active != null;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  // The Acting Director pages; EXIT comes back here and reads the list again.
+  Future<void> _openActing() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext pageContext) {
+          return DirectorHomeScreen(
+            auth: widget.auth,
+            acting: true,
+            onExit: () {
+              Navigator.pop(pageContext);
+            },
+          );
+        },
+      ),
+    );
+    if (mounted) {
+      await _load();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.auth.live.removeReceivedListener(_onLive);
+    widget.auth.live.removeReconnectedListener(_refreshUnread);
+    super.dispose();
+  }
+
+  void _onLive(AppNotification item) {
+    if (mounted) {
+      setState(() {
+        _unread = _unread + 1;
+      });
+    }
+  }
+
+  // After a reconnect the server count is the truth: messages may have come
+  // while the connection was down.
+  Future<void> _refreshUnread() async {
+    try {
+      final int unread = await _dashboard.unreadNotifications();
+      if (mounted) {
+        setState(() {
+          _unread = unread;
+        });
+      }
+    } on ApiException {
+      // The next full load tries again.
+    }
+  }
+
+  Future<void> _openNotifications() async {
+    await openNotifications(Navigator.of(context), widget.auth);
+    await _refreshUnread();
+  }
+
   Future<void> _load() async {
     setState(() {
       _loading = true;
@@ -131,6 +210,7 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
       final CurrentExam exam = await _dashboard.currentExam();
       final List<CourseExam> exams = await _currentExams();
       final int unread = await _dashboard.unreadNotifications();
+      final bool acting = await _hasHandover();
       if (!mounted) {
         return;
       }
@@ -140,6 +220,7 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
         _exam = exam;
         _exams = exams;
         _unread = unread;
+        _acting = acting;
         _loading = false;
       });
     } on ApiException catch (error) {
@@ -189,10 +270,6 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
         showAppSnackBar(context, message);
       },
     );
-  }
-
-  void _openNotifications() {
-    showAppSnackBar(context, 'The notification list is not connected yet.');
   }
 
   Future<void> _openWorkspace(CourseExam exam) async {
@@ -279,12 +356,49 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
     return matching;
   }
 
+  void _openPdf(int paperId, String courseCode) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext pageContext) {
+          return ApprovedPdfScreen(
+            auth: widget.auth,
+            paperId: paperId,
+            courseCode: courseCode,
+          );
+        },
+      ),
+    );
+  }
+
   Widget _examCard(CourseExam exam) {
     final TeacherCourseState state = TeacherCourseState.of(
       exam,
       widget.auth.session.info?.userId,
     );
     final bool expanded = _expandedExamId == exam.courseExamId;
+    final List<CardAction> actions = [
+      CardAction('CLO', () {
+        _openClos(exam);
+      }),
+      CardAction('Topics', () {
+        _openTopics(exam);
+      }),
+      CardAction('Workspace', () {
+        _openWorkspace(exam);
+      }, icon: Icons.arrow_forward),
+    ];
+    // Only the setter may open the approved PDF.
+    final int? paperId = exam.paperId;
+    if (state.label == 'Approved' &&
+        paperId != null &&
+        exam.setterUserId == widget.auth.session.info?.userId) {
+      actions.insert(
+        0,
+        CardAction('View PDF', () {
+          _openPdf(paperId, exam.courseCode);
+        }),
+      );
+    }
     return CourseCard(
       code: exam.courseCode,
       title: exam.courseTitle,
@@ -295,17 +409,7 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
         onInfo: () {
           _openDetails(exam);
         },
-        actions: [
-          CardAction('CLO', () {
-            _openClos(exam);
-          }),
-          CardAction('Topics', () {
-            _openTopics(exam);
-          }),
-          CardAction('Workspace', () {
-            _openWorkspace(exam);
-          }, icon: Icons.arrow_forward),
-        ],
+        actions: actions,
       ),
       onTap: () {
         setState(() {
@@ -342,8 +446,12 @@ class _TeacherHomeTabState extends State<TeacherHomeTab> {
       photo = MemoryImage(bytes);
     }
 
+    VoidCallback? heroAction;
+    if (_acting) {
+      heroAction = _openActing;
+    }
     final List<Widget> list = [
-      SessionHeroCard(sessionLabel: _exam?.label),
+      SessionHeroCard(sessionLabel: _exam?.label, onOpenDirector: heroAction),
       const SizedBox(height: AppSpacing.screen),
       FilterChipBar(
         options: [

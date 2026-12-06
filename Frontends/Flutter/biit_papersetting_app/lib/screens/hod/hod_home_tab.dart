@@ -20,7 +20,9 @@ import '../../widgets/shared/headers.dart';
 import '../../widgets/shared/session_hero_card.dart';
 import '../../widgets/shared/state_views.dart';
 import '../../widgets/shared/status_badge.dart';
+import '../../models/app_notification.dart';
 import '../shared/account_actions.dart';
+import '../shared/notifications_screen.dart';
 
 // HOD home: the current exam and the paper status of the department's courses.
 class HodHomeTab extends StatefulWidget {
@@ -68,9 +70,47 @@ class _HodHomeTabState extends State<HodHomeTab> {
   void initState() {
     super.initState();
     _dashboard = DashboardService(client: widget.auth.client);
+    // The bell turns red at once when a notification arrives.
+    widget.auth.live.addReceivedListener(_onLive);
+    widget.auth.live.addReconnectedListener(_refreshUnread);
     _profiles = ProfileService(client: widget.auth.client);
     _planning = PlanningService(client: widget.auth.client);
     _load();
+  }
+
+  @override
+  void dispose() {
+    widget.auth.live.removeReceivedListener(_onLive);
+    widget.auth.live.removeReconnectedListener(_refreshUnread);
+    super.dispose();
+  }
+
+  void _onLive(AppNotification item) {
+    if (mounted) {
+      setState(() {
+        _unread = _unread + 1;
+      });
+    }
+  }
+
+  // After a reconnect the server count is the truth: messages may have come
+  // while the connection was down.
+  Future<void> _refreshUnread() async {
+    try {
+      final int unread = await _dashboard.unreadNotifications();
+      if (mounted) {
+        setState(() {
+          _unread = unread;
+        });
+      }
+    } on ApiException {
+      // The next full load tries again.
+    }
+  }
+
+  Future<void> _openNotifications() async {
+    await openNotifications(Navigator.of(context), widget.auth);
+    await _refreshUnread();
   }
 
   Future<void> _load() async {
@@ -119,10 +159,6 @@ class _HodHomeTabState extends State<HodHomeTab> {
       onProfile: widget.onOpenProfile,
       onRefresh: _load,
     );
-  }
-
-  void _openNotifications() {
-    showAppSnackBar(context, 'The notification list is not connected yet.');
   }
 
   void _openReview() {

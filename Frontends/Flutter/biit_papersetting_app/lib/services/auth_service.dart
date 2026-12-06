@@ -2,12 +2,16 @@ import '../models/session_info.dart';
 import 'api_client.dart';
 import 'api_exception.dart';
 import 'app_session.dart';
+import 'live_notifications.dart';
 
 // Sign in, sign out, read the session and switch the active role.
 class AuthService {
-  AuthService({required this.client});
+  AuthService({required this.client, LiveNotifications? live})
+    : live = live ?? LiveNotifications.off();
 
   final ApiClient client;
+  // Live notifications: opened after sign in, closed after sign out.
+  final LiveNotifications live;
 
   AppSession get session {
     return client.session;
@@ -24,6 +28,8 @@ class AuthService {
       data['session'] as Map<String, dynamic>,
     );
     session.start(data['sessionId'] as String, info);
+    // Not awaited: Login must not wait for the live connection.
+    live.start(data['sessionId'] as String);
     return info;
   }
 
@@ -61,6 +67,7 @@ class AuthService {
       }
     }
     session.clear();
+    await live.stop();
     return serverInformed;
   }
 }

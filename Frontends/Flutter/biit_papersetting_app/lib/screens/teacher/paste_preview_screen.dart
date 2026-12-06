@@ -109,6 +109,19 @@ class _PastePreviewScreenState extends State<PastePreviewScreen> {
     final List<Map<String, dynamic>> questions = [];
     for (final _Entry entry in _entries) {
       final Map<String, dynamic> body = entry.form.request('', 'MAIN');
+      final WorkspaceItem original = entry.source.item;
+      // An older question keeps its stem and part text apart. The editor shows
+      // them as one text, so an unedited text is sent back as it was saved.
+      final bool unedited =
+          original.isSimple &&
+          entry.form.text.text.trim() == original.fullText.trim();
+      if (unedited) {
+        body['prompt'] = original.prompt;
+        final List<dynamic> savedParts = body['parts'] as List<dynamic>;
+        final Map<String, dynamic> firstPart =
+            savedParts.first as Map<String, dynamic>;
+        firstPart['text'] = original.parts.first.text;
+      }
       questions.add({
         'sourceItemId': entry.source.sourceItemId,
         'prompt': body['prompt'],
@@ -257,13 +270,15 @@ class _PastePreviewScreenState extends State<PastePreviewScreen> {
   void _addPartEditors(List<PartForm> parts, int level, List<Widget> editors) {
     for (int index = 0; index < parts.length; index++) {
       final PartForm part = parts[index];
-      // editors.add(
-      //   QuestionPartEditor(
-      //     key: ObjectKey(part),
-      //     label: 'Part ${QuestionForm.partLabel(level, index)}',
-      //     fields: _partFields(part),
-      //   ),
-      // );
+      // Parts keep their structure when pasted, so the bin stays disabled.
+      editors.add(
+        QuestionPartEditor(
+          key: ObjectKey(part),
+          label: 'Part ${QuestionForm.partLabel(level, index)}',
+          fields: _partFields(part),
+          onDelete: null,
+        ),
+      );
       _addPartEditors(part.subParts, level + 1, editors);
     }
   }
@@ -356,11 +371,15 @@ class _PastePreviewScreenState extends State<PastePreviewScreen> {
         });
       };
     }
+    String count = '${_entries.length} questions';
+    if (_entries.length == 1) {
+      count = '1 question';
+    }
     final List<Widget> content = [
       PasteImpactCard(
         source: 'From ${widget.copied.paper.source.label}',
         summary:
-            '${_entries.length} questions · ${marksText(_selected)} marks '
+            '${_entries.length} $count · ${marksText(_selected)} marks '
             'selected',
         marksLine:
             'Full Paper: ${marksText(_workspace.mainMarks)} → '

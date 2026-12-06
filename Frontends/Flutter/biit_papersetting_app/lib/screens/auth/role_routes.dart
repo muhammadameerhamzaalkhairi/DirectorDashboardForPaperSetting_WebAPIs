@@ -8,6 +8,7 @@ import '../director/director_home_screen.dart';
 import '../hod/hod_home_screen.dart';
 import '../teacher/teacher_home_screen.dart';
 import 'login_screen.dart';
+import 'role_selection_screen.dart';
 
 // The home page that belongs to the active role.
 Widget homeScreenFor(AuthService auth, SessionInfo info) {
@@ -29,6 +30,40 @@ Widget homeScreenFor(AuthService auth, SessionInfo info) {
   return LoginScreen(
     auth: auth,
     notice: 'Your account has no role this app can open.',
+  );
+}
+
+// True for a user who is both HOD and Teacher: they choose the dashboard.
+bool needsRoleChoice(SessionInfo info) {
+  bool isHod = false;
+  bool isTeacher = false;
+  for (final UserRole role in info.roles) {
+    if (role.roleCode == 'HOD') {
+      isHod = true;
+    }
+    if (role.roleCode == 'TEACHER') {
+      isTeacher = true;
+    }
+  }
+  return isHod && isTeacher;
+}
+
+// Used right after sign-in: the Role Selection screen for an HOD who is also
+// a Teacher, otherwise the home page of the active role.
+void openAfterSignIn(BuildContext context, AuthService auth, SessionInfo info) {
+  if (!needsRoleChoice(info)) {
+    openHome(context, auth, info);
+    return;
+  }
+  Navigator.of(context).pushAndRemoveUntil(
+    MaterialPageRoute<void>(
+      builder: (BuildContext pageContext) {
+        return RoleSelectionScreen(auth: auth);
+      },
+    ),
+    (Route<dynamic> route) {
+      return false;
+    },
   );
 }
 

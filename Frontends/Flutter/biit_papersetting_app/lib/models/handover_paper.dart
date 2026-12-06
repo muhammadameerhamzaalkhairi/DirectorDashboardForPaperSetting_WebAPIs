@@ -8,6 +8,7 @@ class HandoverPaper {
     required this.examType,
     this.courseTitle,
     this.personName,
+    this.setterUserId,
   });
 
   final int paperId;
@@ -19,6 +20,8 @@ class HandoverPaper {
   final String? courseTitle;
   // The setter while waiting, the person who delivered after receipt.
   final String? personName;
+  // The setter, who delivers the packet unless someone else is named.
+  final int? setterUserId;
 
   // One item of GET /api/datacell/receipts/pending.
   factory HandoverPaper.fromPendingJson(Map<String, dynamic> json) {
@@ -29,6 +32,7 @@ class HandoverPaper {
       examType: json['examType'] as String,
       courseTitle: json['courseTitle'] as String?,
       personName: json['setterName'] as String?,
+      setterUserId: json['setterUserId'] as int?,
     );
   }
 
