@@ -33,19 +33,33 @@ public class RoleGrantService
     public async Task<List<RoleGrantResponse>> GetActiveRoleGrantsAsync()
     {
         // ? vw_ActiveUserRole already excludes inactive users and expired grants; join APP_USER for names
-        List<RoleGrantResponse> grants = await (
-            from role in _db.VwActiveUserRoles.AsNoTracking()
-            join user in _db.AppUsers.AsNoTracking() on role.UserId equals user.UserId
-            orderby user.FullName, role.RoleCode
-            select new RoleGrantResponse
-            {
-                UserRoleId = role.UserRoleId,
-                UserId = role.UserId,
-                StaffNumber = user.StaffNumber,
-                FullName = user.FullName,
-                RoleCode = role.RoleCode,
-                DepartmentId = role.DepartmentId
-            }).ToListAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // List<RoleGrantResponse> grants = await (
+        //     from role in _db.VwActiveUserRoles.AsNoTracking()
+        //     join user in _db.AppUsers.AsNoTracking() on role.UserId equals user.UserId
+        //     orderby user.FullName, role.RoleCode
+        //     select new RoleGrantResponse
+        //     {
+        //         UserRoleId = role.UserRoleId,
+        //         UserId = role.UserId,
+        //         StaffNumber = user.StaffNumber,
+        //         FullName = user.FullName,
+        //         RoleCode = role.RoleCode,
+        //         DepartmentId = role.DepartmentId
+        //     }).ToListAsync();
+        List<RoleGrantResponse> grants = await _db.Database
+            .SqlQuery<RoleGrantResponse>($@"
+                SELECT
+                    r.user_role_id AS UserRoleId,
+                    r.user_id AS UserId,
+                    u.staff_number AS StaffNumber,
+                    u.full_name AS FullName,
+                    r.role_code AS RoleCode,
+                    r.department_id AS DepartmentId
+                FROM dbo.vw_ActiveUserRole AS r
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = r.user_id
+                ORDER BY u.full_name, r.role_code")
+            .ToListAsync();
 
         return grants;
     }
@@ -53,10 +67,22 @@ public class RoleGrantService
     // * Eligible role selection: which roles this staff member can be granted, and in which departments
     public async Task<RoleOptionsResponse> GetRoleOptionsAsync(int userId)
     {
-        var user = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId)
-            .Select(u => new { u.UserId, u.FullName, u.IsActive, u.HomeDepartmentId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var user = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId)
+        //     .Select(u => new { u.UserId, u.FullName, u.IsActive, u.HomeDepartmentId })
+        //     .FirstOrDefaultAsync();
+        List<OptionUserRow> userRows = await _db.Database
+            .SqlQuery<OptionUserRow>($@"
+                SELECT TOP (1)
+                    user_id AS UserId,
+                    full_name AS FullName,
+                    is_active AS IsActive,
+                    home_department_id AS HomeDepartmentId
+                FROM dbo.APP_USER
+                WHERE user_id = {userId}")
+            .ToListAsync();
+        OptionUserRow? user = userRows.Count > 0 ? userRows[0] : null;
         if (user == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Staff account not found.");
@@ -64,7 +90,11 @@ public class RoleGrantService
 
         List<StaffRoleResponse> activeRoles = await _staffDirectory.GetActiveRolesAsync(userId);
         List<DepartmentOption> departments = await GetDepartmentsAsync();
-        List<string> roleCodes = await _db.Roles.AsNoTracking().OrderBy(role => role.RoleId).Select(role => role.RoleCode).ToListAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // List<string> roleCodes = await _db.Roles.AsNoTracking().OrderBy(role => role.RoleId).Select(role => role.RoleCode).ToListAsync();
+        List<string> roleCodes = await _db.Database
+            .SqlQuery<string>($@"SELECT role_code AS Value FROM dbo.ROLE ORDER BY role_id")
+            .ToListAsync();
 
         RoleOptionsResponse response = new RoleOptionsResponse();
         response.UserId = user.UserId;
@@ -222,9 +252,31 @@ public class RoleGrantService
 
     private async Task<List<DepartmentOption>> GetDepartmentsAsync()
     {
-        return await _db.Departments.AsNoTracking()
-            .OrderBy(d => d.DepartmentCode)
-            .Select(d => new DepartmentOption { DepartmentId = d.DepartmentId, DepartmentCode = d.DepartmentCode, DepartmentName = d.DepartmentName })
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.Departments.AsNoTracking()
+        //     .OrderBy(d => d.DepartmentCode)
+        //     .Select(d => new DepartmentOption { DepartmentId = d.DepartmentId, DepartmentCode = d.DepartmentCode, DepartmentName = d.DepartmentName })
+        //     .ToListAsync();
+        return await _db.Database
+            .SqlQuery<DepartmentOption>($@"
+                SELECT
+                    department_id AS DepartmentId,
+                    department_code AS DepartmentCode,
+                    department_name AS DepartmentName
+                FROM dbo.DEPARTMENT
+                ORDER BY department_code")
             .ToListAsync();
+    }
+
+    // * The staff account fields that decide which roles can be granted
+    private class OptionUserRow
+    {
+        public int UserId { get; set; }
+
+        public string FullName { get; set; } = null!;
+
+        public bool IsActive { get; set; }
+
+        public int? HomeDepartmentId { get; set; }
     }
 }
