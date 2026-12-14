@@ -55,31 +55,73 @@ public class ReviewService
             throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "Only reviewers have a review queue.");
         }
 
-        var papers = await _db.Papers.AsNoTracking()
-            .Where(p => p.DeletedAt == null && (isDirector ? ReviewableStates.Contains(p.WorkflowStatus) : p.WorkflowStatus == "SUBMITTED"))
-            .Where(p => isDirector || actor.DepartmentId == null || p.CourseExam.Offering.LeadDepartmentId == actor.DepartmentId)
-            .Select(p => new
-            {
-                p.PaperId,
-                p.WorkflowStatus,
-                p.CourseExam.Offering.Course.CourseCode,
-                p.CourseExam.Offering.Course.CourseTitle,
-                p.CourseExam.ExamCycle.ExamType,
-                Submission = _db.PaperSubmissions.Where(s => s.PaperVersion.PaperId == p.PaperId).OrderByDescending(s => s.SubmissionId)
-                    .Select(s => new { s.SubmissionId, s.SubmittedAt }).FirstOrDefault(),
-                Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => a.SetterUser.FullName).FirstOrDefault()
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var papers = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.DeletedAt == null && (isDirector ? ReviewableStates.Contains(p.WorkflowStatus) : p.WorkflowStatus == "SUBMITTED"))
+        //     .Where(p => isDirector || actor.DepartmentId == null || p.CourseExam.Offering.LeadDepartmentId == actor.DepartmentId)
+        //     .Select(p => new
+        //     {
+        //         p.PaperId,
+        //         p.WorkflowStatus,
+        //         p.CourseExam.Offering.Course.CourseCode,
+        //         p.CourseExam.Offering.Course.CourseTitle,
+        //         p.CourseExam.ExamCycle.ExamType,
+        //         Submission = _db.PaperSubmissions.Where(s => s.PaperVersion.PaperId == p.PaperId).OrderByDescending(s => s.SubmissionId)
+        //             .Select(s => new { s.SubmissionId, s.SubmittedAt }).FirstOrDefault(),
+        //         Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => a.SetterUser.FullName).FirstOrDefault()
+        //     })
+        //     .ToListAsync();
+        // * Director: SUBMITTED and HOD_REVIEWED. HOD: SUBMITTED only, limited to their department if they have one.
+        int directorFlag = isDirector ? 1 : 0;
+        int departmentFilterFlag = !isDirector && actor.DepartmentId != null ? 1 : 0;
+        int departmentId = actor.DepartmentId ?? 0;
+        List<QueuePaperRow> papers = await _db.Database
+            .SqlQuery<QueuePaperRow>($@"
+                SELECT
+                    p.paper_id AS PaperId,
+                    p.workflow_status AS WorkflowStatus,
+                    c.course_code AS CourseCode,
+                    c.course_title AS CourseTitle,
+                    cycle.exam_type AS ExamType,
+                    latest.submission_id AS SubmissionId,
+                    latest.submitted_at AS SubmittedAt,
+                    (SELECT TOP (1) u.full_name
+                        FROM dbo.PAPER_ASSIGNMENT AS a
+                        INNER JOIN dbo.APP_USER AS u ON u.user_id = a.setter_user_id
+                        WHERE a.paper_id = p.paper_id AND a.ended_at IS NULL) AS Setter
+                FROM dbo.PAPER AS p
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                INNER JOIN dbo.COURSE AS c ON c.course_id = o.course_id
+                INNER JOIN dbo.EXAM_CYCLE AS cycle ON cycle.exam_cycle_id = ce.exam_cycle_id
+                LEFT JOIN (
+                    SELECT s.submission_id, s.submitted_at, v.paper_id,
+                        ROW_NUMBER() OVER (PARTITION BY v.paper_id ORDER BY s.submission_id DESC) AS row_no
+                    FROM dbo.PAPER_SUBMISSION AS s
+                    INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = s.paper_version_id
+                ) AS latest ON latest.paper_id = p.paper_id AND latest.row_no = 1
+                WHERE p.deleted_at IS NULL
+                    AND (
+                        ({directorFlag} = 1 AND p.workflow_status IN (N'SUBMITTED', N'HOD_REVIEWED'))
+                        OR ({directorFlag} = 0 AND p.workflow_status = N'SUBMITTED')
+                    )
+                    AND ({departmentFilterFlag} = 0 OR o.lead_department_id = {departmentId})")
             .ToListAsync();
 
         List<ReviewQueueItem> queue = new List<ReviewQueueItem>();
-        foreach (var paper in papers.Where(p => p.Submission != null))
+        foreach (QueuePaperRow paper in papers.Where(p => p.SubmissionId != null))
         {
-            int latestVersion = await LatestReviewVersionIdAsync(paper.Submission!.SubmissionId);
-            int revision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == latestVersion).Select(v => v.RevisionNumber).FirstAsync();
+            int latestVersion = await LatestReviewVersionIdAsync(paper.SubmissionId!.Value);
+            // ORIGINAL LINQ (kept for reference)
+            // int revision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == latestVersion).Select(v => v.RevisionNumber).FirstAsync();
+            List<int> revisions = await _db.Database
+                .SqlQuery<int>($@"SELECT TOP (1) revision_number AS Value FROM dbo.PAPER_VERSION WHERE paper_version_id = {latestVersion}")
+                .ToListAsync();
+            int revision = revisions.First();
             queue.Add(new ReviewQueueItem
             {
                 PaperId = paper.PaperId,
-                SubmissionId = paper.Submission.SubmissionId,
+                SubmissionId = paper.SubmissionId.Value,
                 PaperVersionId = latestVersion,
                 RevisionNumber = revision,
                 CourseCode = paper.CourseCode,
@@ -87,7 +129,7 @@ public class ReviewService
                 ExamType = paper.ExamType,
                 PaperStatus = paper.WorkflowStatus,
                 SetterName = paper.Setter ?? "",
-                SubmittedAtUtc = DateTime.SpecifyKind(paper.Submission.SubmittedAt, DateTimeKind.Utc)
+                SubmittedAtUtc = DateTime.SpecifyKind(paper.SubmittedAt!.Value, DateTimeKind.Utc)
             });
         }
 
@@ -108,35 +150,79 @@ public class ReviewService
         detail.ExamType = submission.ExamType;
         detail.SubmittedAtUtc = DateTime.SpecifyKind(submission.SubmittedAt, DateTimeKind.Utc);
         detail.SubmittedBy = submission.SubmittedBy;
-        detail.Versions = await _db.PaperReviewVersions.AsNoTracking()
-            .Where(r => r.SubmissionId == submissionId)
-            .OrderBy(r => r.PaperVersion.RevisionNumber)
-            .Select(r => new ReviewVersionResponse
-            {
-                PaperVersionId = r.PaperVersionId,
-                RevisionNumber = r.PaperVersion.RevisionNumber,
-                CreatedBy = r.PaperVersion.CreatedByUser.FullName,
-                RevisionReason = r.PaperVersion.RevisionReason,
-                CreatedAtUtc = DateTime.SpecifyKind(r.PaperVersion.CreatedAt, DateTimeKind.Utc)
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // detail.Versions = await _db.PaperReviewVersions.AsNoTracking()
+        //     .Where(r => r.SubmissionId == submissionId)
+        //     .OrderBy(r => r.PaperVersion.RevisionNumber)
+        //     .Select(r => new ReviewVersionResponse
+        //     {
+        //         PaperVersionId = r.PaperVersionId,
+        //         RevisionNumber = r.PaperVersion.RevisionNumber,
+        //         CreatedBy = r.PaperVersion.CreatedByUser.FullName,
+        //         RevisionReason = r.PaperVersion.RevisionReason,
+        //         CreatedAtUtc = DateTime.SpecifyKind(r.PaperVersion.CreatedAt, DateTimeKind.Utc)
+        //     })
+        //     .ToListAsync();
+        detail.Versions = await _db.Database
+            .SqlQuery<ReviewVersionResponse>($@"
+                SELECT
+                    r.paper_version_id AS PaperVersionId,
+                    v.revision_number AS RevisionNumber,
+                    u.full_name AS CreatedBy,
+                    v.revision_reason AS RevisionReason,
+                    v.created_at AS CreatedAtUtc
+                FROM dbo.PAPER_REVIEW_VERSION AS r
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = r.paper_version_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = v.created_by_user_id
+                WHERE r.submission_id = {submissionId}
+                ORDER BY v.revision_number")
             .ToListAsync();
+        foreach (ReviewVersionResponse version in detail.Versions)
+        {
+            version.CreatedAtUtc = DateTime.SpecifyKind(version.CreatedAtUtc, DateTimeKind.Utc);
+        }
+
         detail.LatestReviewVersionId = detail.Versions.Last().PaperVersionId;
-        detail.Reviews = await _db.Reviews.AsNoTracking()
-            .Where(r => r.SubmissionId == submissionId)
-            .OrderBy(r => r.ReviewId)
-            .Select(r => new ReviewRecordResponse
-            {
-                ReviewId = r.ReviewId,
-                Stage = r.ReviewStage,
-                Decision = r.Decision,
-                Feedback = r.Feedback,
-                ReviewedVersionId = r.ReviewedVersionId,
-                ReviewedRevisionNumber = r.ReviewedVersion.RevisionNumber,
-                ReviewerName = r.ReviewerUser.FullName,
-                DelegationId = r.DelegationId,
-                ReviewedAtUtc = DateTime.SpecifyKind(r.ReviewedAt, DateTimeKind.Utc)
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // detail.Reviews = await _db.Reviews.AsNoTracking()
+        //     .Where(r => r.SubmissionId == submissionId)
+        //     .OrderBy(r => r.ReviewId)
+        //     .Select(r => new ReviewRecordResponse
+        //     {
+        //         ReviewId = r.ReviewId,
+        //         Stage = r.ReviewStage,
+        //         Decision = r.Decision,
+        //         Feedback = r.Feedback,
+        //         ReviewedVersionId = r.ReviewedVersionId,
+        //         ReviewedRevisionNumber = r.ReviewedVersion.RevisionNumber,
+        //         ReviewerName = r.ReviewerUser.FullName,
+        //         DelegationId = r.DelegationId,
+        //         ReviewedAtUtc = DateTime.SpecifyKind(r.ReviewedAt, DateTimeKind.Utc)
+        //     })
+        //     .ToListAsync();
+        detail.Reviews = await _db.Database
+            .SqlQuery<ReviewRecordResponse>($@"
+                SELECT
+                    r.review_id AS ReviewId,
+                    r.review_stage AS Stage,
+                    r.decision AS Decision,
+                    r.feedback AS Feedback,
+                    r.reviewed_version_id AS ReviewedVersionId,
+                    v.revision_number AS ReviewedRevisionNumber,
+                    u.full_name AS ReviewerName,
+                    r.delegation_id AS DelegationId,
+                    r.reviewed_at AS ReviewedAtUtc
+                FROM dbo.REVIEW AS r
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = r.reviewed_version_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = r.reviewer_user_id
+                WHERE r.submission_id = {submissionId}
+                ORDER BY r.review_id")
             .ToListAsync();
+        foreach (ReviewRecordResponse review in detail.Reviews)
+        {
+            review.ReviewedAtUtc = DateTime.SpecifyKind(review.ReviewedAtUtc, DateTimeKind.Utc);
+        }
+
         return detail;
     }
 
@@ -273,24 +359,45 @@ public class ReviewService
     public async Task<List<QuestionReviewStatusItem>> GetQuestionStatusAsync(ActorContext actor, int versionId)
     {
         await RequireReviewerAsync(actor, versionId);
-        var items = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == versionId && i.Placement != Placements.Trash)
-            .OrderBy(i => i.Placement).ThenBy(i => i.SortOrder)
-            .Select(i => new
-            {
-                i.PaperItemId,
-                i.Placement,
-                Viewed = _db.QuestionReviewViews.Where(v => v.PaperItemId == i.PaperItemId && v.ReviewerUserId == actor.UserId).Select(v => (DateTime?)v.FirstViewedAt).FirstOrDefault(),
-                Open = _db.Comments.Count(c => c.PaperItemId == i.PaperItemId && c.TargetType == "QUESTION" && c.ParentCommentId == null && c.ResolvedAt == null),
-                Resolved = _db.Comments.Count(c => c.PaperItemId == i.PaperItemId && c.TargetType == "QUESTION" && c.ParentCommentId == null && c.ResolvedAt != null)
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var items = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == versionId && i.Placement != Placements.Trash)
+        //     .OrderBy(i => i.Placement).ThenBy(i => i.SortOrder)
+        //     .Select(i => new
+        //     {
+        //         i.PaperItemId,
+        //         i.Placement,
+        //         Viewed = _db.QuestionReviewViews.Where(v => v.PaperItemId == i.PaperItemId && v.ReviewerUserId == actor.UserId).Select(v => (DateTime?)v.FirstViewedAt).FirstOrDefault(),
+        //         Open = _db.Comments.Count(c => c.PaperItemId == i.PaperItemId && c.TargetType == "QUESTION" && c.ParentCommentId == null && c.ResolvedAt == null),
+        //         Resolved = _db.Comments.Count(c => c.PaperItemId == i.PaperItemId && c.TargetType == "QUESTION" && c.ParentCommentId == null && c.ResolvedAt != null)
+        //     })
+        //     .ToListAsync();
+        List<QuestionStatusRow> items = await _db.Database
+            .SqlQuery<QuestionStatusRow>($@"
+                SELECT
+                    i.paper_item_id AS PaperItemId,
+                    i.placement AS Placement,
+                    (SELECT TOP (1) w.first_viewed_at
+                        FROM dbo.QUESTION_REVIEW_VIEW AS w
+                        WHERE w.paper_item_id = i.paper_item_id AND w.reviewer_user_id = {actor.UserId}) AS Viewed,
+                    (SELECT COUNT(*)
+                        FROM dbo.COMMENT AS c
+                        WHERE c.paper_item_id = i.paper_item_id AND c.target_type = N'QUESTION'
+                            AND c.parent_comment_id IS NULL AND c.resolved_at IS NULL) AS [Open],
+                    (SELECT COUNT(*)
+                        FROM dbo.COMMENT AS c
+                        WHERE c.paper_item_id = i.paper_item_id AND c.target_type = N'QUESTION'
+                            AND c.parent_comment_id IS NULL AND c.resolved_at IS NOT NULL) AS Resolved
+                FROM dbo.PAPER_ITEM AS i
+                WHERE i.paper_version_id = {versionId} AND i.placement <> N'TRASH'
+                ORDER BY i.placement, i.sort_order")
             .ToListAsync();
 
         List<QuestionReviewStatusItem> list = new List<QuestionReviewStatusItem>();
         foreach (string placement in new[] { Placements.Main, Placements.Extra })
         {
             int number = 0;
-            foreach (var item in items.Where(i => i.Placement == placement))
+            foreach (QuestionStatusRow item in items.Where(i => i.Placement == placement))
             {
                 number++;
                 list.Add(new QuestionReviewStatusItem
@@ -323,22 +430,52 @@ public class ReviewService
     public async Task<List<CommentResponse>> GetCommentsAsync(ActorContext actor, int versionId)
     {
         await _workspace.RequireReaderAsync(actor, versionId);
-        List<CommentResponse> all = await _db.Comments.AsNoTracking()
-            .Where(c => c.PaperVersionId == versionId)
-            .OrderBy(c => c.CommentId)
-            .Select(c => new CommentResponse
-            {
-                CommentId = c.CommentId,
-                PaperItemId = c.PaperItemId,
-                ParentCommentId = c.ParentCommentId,
-                TargetType = c.TargetType,
-                Text = c.CommentText,
-                AuthorUserId = c.AuthorUserId,
-                AuthorName = c.AuthorUser.FullName,
-                CreatedAtUtc = DateTime.SpecifyKind(c.CreatedAt, DateTimeKind.Utc),
-                ResolvedAtUtc = c.ResolvedAt == null ? null : DateTime.SpecifyKind(c.ResolvedAt.Value, DateTimeKind.Utc)
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // List<CommentResponse> all = await _db.Comments.AsNoTracking()
+        //     .Where(c => c.PaperVersionId == versionId)
+        //     .OrderBy(c => c.CommentId)
+        //     .Select(c => new CommentResponse
+        //     {
+        //         CommentId = c.CommentId,
+        //         PaperItemId = c.PaperItemId,
+        //         ParentCommentId = c.ParentCommentId,
+        //         TargetType = c.TargetType,
+        //         Text = c.CommentText,
+        //         AuthorUserId = c.AuthorUserId,
+        //         AuthorName = c.AuthorUser.FullName,
+        //         CreatedAtUtc = DateTime.SpecifyKind(c.CreatedAt, DateTimeKind.Utc),
+        //         ResolvedAtUtc = c.ResolvedAt == null ? null : DateTime.SpecifyKind(c.ResolvedAt.Value, DateTimeKind.Utc)
+        //     })
+        //     .ToListAsync();
+        List<CommentRow> rows = await _db.Database
+            .SqlQuery<CommentRow>($@"
+                SELECT
+                    c.comment_id AS CommentId,
+                    c.paper_item_id AS PaperItemId,
+                    c.parent_comment_id AS ParentCommentId,
+                    c.target_type AS TargetType,
+                    c.comment_text AS CommentText,
+                    c.author_user_id AS AuthorUserId,
+                    u.full_name AS AuthorName,
+                    c.created_at AS CreatedAt,
+                    c.resolved_at AS ResolvedAt
+                FROM dbo.COMMENT AS c
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = c.author_user_id
+                WHERE c.paper_version_id = {versionId}
+                ORDER BY c.comment_id")
             .ToListAsync();
+        List<CommentResponse> all = rows.Select(c => new CommentResponse
+        {
+            CommentId = c.CommentId,
+            PaperItemId = c.PaperItemId,
+            ParentCommentId = c.ParentCommentId,
+            TargetType = c.TargetType,
+            Text = c.CommentText,
+            AuthorUserId = c.AuthorUserId,
+            AuthorName = c.AuthorName,
+            CreatedAtUtc = DateTime.SpecifyKind(c.CreatedAt, DateTimeKind.Utc),
+            ResolvedAtUtc = c.ResolvedAt == null ? null : DateTime.SpecifyKind(c.ResolvedAt.Value, DateTimeKind.Utc)
+        }).ToList();
 
         // ? Threads: replies under their parent
         Dictionary<int, CommentResponse> byId = all.ToDictionary(c => c.CommentId);
@@ -420,10 +557,25 @@ public class ReviewService
     // ? Returns the delegation id the procedures need for an Acting Director.
     private async Task<int?> RequireReviewerAsync(ActorContext actor, int versionId)
     {
-        var version = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperVersionId == versionId)
-            .Select(v => new { v.Paper.CourseExam.Offering.LeadDepartmentId, InReview = _db.PaperReviewVersions.Any(r => r.PaperVersionId == v.PaperVersionId) })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var version = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperVersionId == versionId)
+        //     .Select(v => new { v.Paper.CourseExam.Offering.LeadDepartmentId, InReview = _db.PaperReviewVersions.Any(r => r.PaperVersionId == v.PaperVersionId) })
+        //     .FirstOrDefaultAsync();
+        List<ReviewerVersionRow> versionRows = await _db.Database
+            .SqlQuery<ReviewerVersionRow>($@"
+                SELECT TOP (1)
+                    o.lead_department_id AS LeadDepartmentId,
+                    CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.PAPER_REVIEW_VERSION AS r WHERE r.paper_version_id = v.paper_version_id
+                    ) THEN 1 ELSE 0 END AS bit) AS InReview
+                FROM dbo.PAPER_VERSION AS v
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                WHERE v.paper_version_id = {versionId}")
+            .ToListAsync();
+        ReviewerVersionRow? version = versionRows.Count > 0 ? versionRows[0] : null;
         if (version == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper version not found.");
@@ -452,47 +604,99 @@ public class ReviewService
 
     private async Task<int> LatestReviewVersionIdAsync(int submissionId)
     {
-        return await _db.PaperReviewVersions.AsNoTracking()
-            .Where(r => r.SubmissionId == submissionId)
-            .MaxAsync(r => r.PaperVersionId);
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.PaperReviewVersions.AsNoTracking()
+        //     .Where(r => r.SubmissionId == submissionId)
+        //     .MaxAsync(r => r.PaperVersionId);
+        // ? MAX of no rows is NULL; like MaxAsync, that is an error here
+        List<int?> maxRows = await _db.Database
+            .SqlQuery<int?>($@"SELECT MAX(paper_version_id) AS Value FROM dbo.PAPER_REVIEW_VERSION WHERE submission_id = {submissionId}")
+            .ToListAsync();
+        return maxRows[0] ?? throw new InvalidOperationException("Sequence contains no elements.");
     }
 
     private async Task<List<string>> UnalignedMappingsAsync(int versionId)
     {
-        return await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == versionId && i.Placement == Placements.Main)
-            .SelectMany(i => _db.CloMappings.Where(m => m.QuestionVersionId == i.QuestionVersionId)
-                .Select(m => new
-                {
-                    i.SortOrder,
-                    m.ExamClo.Clo.CloCode,
-                    Status = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => c.CheckStatus).FirstOrDefault()
-                }))
-            .Where(x => x.Status == null || x.Status != "ALIGNED")
-            .OrderBy(x => x.SortOrder)
-            .Select(x => x.CloCode + " mapping of the question at position " + x.SortOrder + " is " + (x.Status ?? "not checked yet"))
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == versionId && i.Placement == Placements.Main)
+        //     .SelectMany(i => _db.CloMappings.Where(m => m.QuestionVersionId == i.QuestionVersionId)
+        //         .Select(m => new
+        //         {
+        //             i.SortOrder,
+        //             m.ExamClo.Clo.CloCode,
+        //             Status = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => c.CheckStatus).FirstOrDefault()
+        //         }))
+        //     .Where(x => x.Status == null || x.Status != "ALIGNED")
+        //     .OrderBy(x => x.SortOrder)
+        //     .Select(x => x.CloCode + " mapping of the question at position " + x.SortOrder + " is " + (x.Status ?? "not checked yet"))
+        //     .ToListAsync();
+        return await _db.Database
+            .SqlQuery<string>($@"
+                SELECT mapping.CloCode + N' mapping of the question at position ' + CAST(mapping.SortOrder AS nvarchar(max))
+                    + N' is ' + COALESCE(mapping.Status, N'not checked yet') AS Value
+                FROM dbo.PAPER_ITEM AS i
+                CROSS APPLY (
+                    SELECT
+                        i.sort_order AS SortOrder,
+                        c.clo_code AS CloCode,
+                        (SELECT TOP (1) k.check_status FROM dbo.vw_LatestCLOCheck AS k WHERE k.mapping_id = m.mapping_id) AS Status
+                    FROM dbo.CLO_MAPPING AS m
+                    INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                    INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                    WHERE m.question_version_id = i.question_version_id
+                ) AS mapping
+                WHERE i.paper_version_id = {versionId} AND i.placement = N'MAIN'
+                    AND (mapping.Status IS NULL OR mapping.Status <> N'ALIGNED')
+                ORDER BY mapping.SortOrder")
             .ToListAsync();
     }
 
     private async Task<SubmissionInfo> FindSubmissionAsync(int submissionId)
     {
-        SubmissionInfo? submission = await _db.PaperSubmissions.AsNoTracking()
-            .Where(s => s.SubmissionId == submissionId && s.PaperVersion.Paper.DeletedAt == null)
-            .Select(s => new SubmissionInfo
-            {
-                SubmissionId = s.SubmissionId,
-                SubmissionNumber = s.SubmissionNumber,
-                PaperVersionId = s.PaperVersionId,
-                PaperId = s.PaperVersion.PaperId,
-                WorkflowStatus = s.PaperVersion.Paper.WorkflowStatus,
-                CourseExamId = s.PaperVersion.Paper.CourseExamId,
-                LeadDepartmentId = s.PaperVersion.Paper.CourseExam.Offering.LeadDepartmentId,
-                CourseCode = s.PaperVersion.Paper.CourseExam.Offering.Course.CourseCode,
-                ExamType = s.PaperVersion.Paper.CourseExam.ExamCycle.ExamType,
-                SubmittedAt = s.SubmittedAt,
-                SubmittedBy = s.SubmittedByUser.FullName
-            })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // SubmissionInfo? submission = await _db.PaperSubmissions.AsNoTracking()
+        //     .Where(s => s.SubmissionId == submissionId && s.PaperVersion.Paper.DeletedAt == null)
+        //     .Select(s => new SubmissionInfo
+        //     {
+        //         SubmissionId = s.SubmissionId,
+        //         SubmissionNumber = s.SubmissionNumber,
+        //         PaperVersionId = s.PaperVersionId,
+        //         PaperId = s.PaperVersion.PaperId,
+        //         WorkflowStatus = s.PaperVersion.Paper.WorkflowStatus,
+        //         CourseExamId = s.PaperVersion.Paper.CourseExamId,
+        //         LeadDepartmentId = s.PaperVersion.Paper.CourseExam.Offering.LeadDepartmentId,
+        //         CourseCode = s.PaperVersion.Paper.CourseExam.Offering.Course.CourseCode,
+        //         ExamType = s.PaperVersion.Paper.CourseExam.ExamCycle.ExamType,
+        //         SubmittedAt = s.SubmittedAt,
+        //         SubmittedBy = s.SubmittedByUser.FullName
+        //     })
+        //     .FirstOrDefaultAsync();
+        List<SubmissionInfo> submissionRows = await _db.Database
+            .SqlQuery<SubmissionInfo>($@"
+                SELECT TOP (1)
+                    s.submission_id AS SubmissionId,
+                    s.submission_number AS SubmissionNumber,
+                    s.paper_version_id AS PaperVersionId,
+                    v.paper_id AS PaperId,
+                    p.workflow_status AS WorkflowStatus,
+                    p.course_exam_id AS CourseExamId,
+                    o.lead_department_id AS LeadDepartmentId,
+                    c.course_code AS CourseCode,
+                    cycle.exam_type AS ExamType,
+                    s.submitted_at AS SubmittedAt,
+                    u.full_name AS SubmittedBy
+                FROM dbo.PAPER_SUBMISSION AS s
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = s.paper_version_id
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                INNER JOIN dbo.COURSE AS c ON c.course_id = o.course_id
+                INNER JOIN dbo.EXAM_CYCLE AS cycle ON cycle.exam_cycle_id = ce.exam_cycle_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = s.submitted_by_user_id
+                WHERE s.submission_id = {submissionId} AND p.deleted_at IS NULL")
+            .ToListAsync();
+        SubmissionInfo? submission = submissionRows.Count > 0 ? submissionRows[0] : null;
         if (submission == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Submission not found.");
@@ -532,6 +736,67 @@ public class ReviewService
         }
 
         return row;
+    }
+
+    // * Rows returned by the raw SQL of the read methods
+    private class QueuePaperRow
+    {
+        public int PaperId { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+
+        public string CourseCode { get; set; } = null!;
+
+        public string CourseTitle { get; set; } = null!;
+
+        public string ExamType { get; set; } = null!;
+
+        public int? SubmissionId { get; set; }
+
+        public DateTime? SubmittedAt { get; set; }
+
+        public string? Setter { get; set; }
+    }
+
+    private class QuestionStatusRow
+    {
+        public int PaperItemId { get; set; }
+
+        public string Placement { get; set; } = null!;
+
+        public DateTime? Viewed { get; set; }
+
+        public int Open { get; set; }
+
+        public int Resolved { get; set; }
+    }
+
+    private class CommentRow
+    {
+        public int CommentId { get; set; }
+
+        public int? PaperItemId { get; set; }
+
+        public int? ParentCommentId { get; set; }
+
+        public string TargetType { get; set; } = null!;
+
+        public string CommentText { get; set; } = null!;
+
+        public int AuthorUserId { get; set; }
+
+        public string AuthorName { get; set; } = null!;
+
+        public DateTime CreatedAt { get; set; }
+
+        public DateTime? ResolvedAt { get; set; }
+    }
+
+    private class ReviewerVersionRow
+    {
+        public int LeadDepartmentId { get; set; }
+
+        public bool InReview { get; set; }
     }
 
     private class SubmissionInfo
