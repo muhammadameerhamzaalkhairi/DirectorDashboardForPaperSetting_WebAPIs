@@ -87,6 +87,127 @@ public class PaperWorkspaceService
         public int CourseExamId { get; set; }
     }
 
+    // * Rows returned by the raw SQL of the read methods
+    private class VersionListRow
+    {
+        public int PaperVersionId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public DateTime? FrozenAt { get; set; }
+
+        public string RevisionReason { get; set; } = null!;
+
+        public DateTime CreatedAt { get; set; }
+
+        public string FullName { get; set; } = null!;
+
+        public int? BasedOnVersionId { get; set; }
+    }
+
+    private class VersionSummaryRow
+    {
+        public int PaperVersionId { get; set; }
+
+        public int? MainQuestionCount { get; set; }
+
+        public decimal? AddedMarks { get; set; }
+    }
+
+    private class QuestionOwnerRow
+    {
+        public int QuestionId { get; set; }
+
+        public int PaperId { get; set; }
+    }
+
+    private class AttachmentFileRow
+    {
+        public string StorageKey { get; set; } = null!;
+
+        public string MimeType { get; set; } = null!;
+
+        public string OriginalName { get; set; } = null!;
+    }
+
+    private class ItemRow
+    {
+        public int PaperItemId { get; set; }
+
+        public string Placement { get; set; } = null!;
+
+        public int SortOrder { get; set; }
+
+        public string? DisplayNumber { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int QuestionId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public string PromptText { get; set; } = null!;
+
+        public string Difficulty { get; set; } = null!;
+
+        public int AuthorUserId { get; set; }
+
+        public string AuthorName { get; set; } = null!;
+    }
+
+    private class PartRow
+    {
+        public int QuestionPartId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int? ParentPartId { get; set; }
+
+        public string PartKind { get; set; } = null!;
+
+        public string PartLabel { get; set; } = null!;
+
+        public int PartOrder { get; set; }
+
+        public string PartText { get; set; } = null!;
+
+        public int? TopicId { get; set; }
+
+        public string? TopicTitle { get; set; }
+
+        public decimal? Marks { get; set; }
+
+        public string? Difficulty { get; set; }
+    }
+
+    private class MappingRow
+    {
+        public int MappingId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int? QuestionPartId { get; set; }
+
+        public int ExamCloId { get; set; }
+
+        public string CloCode { get; set; } = null!;
+    }
+
+    private class AttachmentRow
+    {
+        public int AttachmentId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int? QuestionPartId { get; set; }
+
+        public int DisplayOrder { get; set; }
+
+        public string OriginalName { get; set; } = null!;
+
+        public string MimeType { get; set; } = null!;
+    }
+
     // ---------- Reading ----------
 
     public async Task<PaperWorkspaceResponse> GetWorkspaceAsync(ActorContext actor, int versionId)
@@ -112,15 +233,38 @@ public class PaperWorkspaceService
         response.DurationMinutes = context.DurationMinutes;
 
         // * Locked common topics and confirmed CLOs: the only topics and outcomes questions may use
-        response.CommonTopics = await _db.ExamCommonTopics.AsNoTracking()
-            .Where(t => t.CourseExamId == context.Exam.CourseExamId)
-            .OrderBy(t => t.Topic.SortOrder)
-            .Select(t => new OutlineTopicResponse { TopicId = t.TopicId, TopicTitle = t.Topic.TopicTitle, ParentTopicId = t.Topic.ParentTopicId, WeekNumber = t.Topic.WeekNumber, SortOrder = t.Topic.SortOrder })
+        // ORIGINAL LINQ (kept for reference)
+        // response.CommonTopics = await _db.ExamCommonTopics.AsNoTracking()
+        //     .Where(t => t.CourseExamId == context.Exam.CourseExamId)
+        //     .OrderBy(t => t.Topic.SortOrder)
+        //     .Select(t => new OutlineTopicResponse { TopicId = t.TopicId, TopicTitle = t.Topic.TopicTitle, ParentTopicId = t.Topic.ParentTopicId, WeekNumber = t.Topic.WeekNumber, SortOrder = t.Topic.SortOrder })
+        //     .ToListAsync();
+        response.CommonTopics = await _db.Database
+            .SqlQuery<OutlineTopicResponse>($@"
+                SELECT
+                    e.topic_id AS TopicId,
+                    t.topic_title AS TopicTitle,
+                    t.parent_topic_id AS ParentTopicId,
+                    t.week_number AS WeekNumber,
+                    t.sort_order AS SortOrder
+                FROM dbo.EXAM_COMMON_TOPIC AS e
+                INNER JOIN dbo.TOPIC AS t ON t.topic_id = e.topic_id
+                WHERE e.course_exam_id = {context.Exam.CourseExamId}
+                ORDER BY t.sort_order")
             .ToListAsync();
-        response.ExamClos = await _db.ExamClos.AsNoTracking()
-            .Where(e => e.CourseExamId == context.Exam.CourseExamId)
-            .OrderBy(e => e.Clo.CloCode)
-            .Select(e => new ExamCloOption { ExamCloId = e.ExamCloId, CloCode = e.Clo.CloCode, CloStatement = e.Clo.CloStatement })
+        // ORIGINAL LINQ (kept for reference)
+        // response.ExamClos = await _db.ExamClos.AsNoTracking()
+        //     .Where(e => e.CourseExamId == context.Exam.CourseExamId)
+        //     .OrderBy(e => e.Clo.CloCode)
+        //     .Select(e => new ExamCloOption { ExamCloId = e.ExamCloId, CloCode = e.Clo.CloCode, CloStatement = e.Clo.CloStatement })
+        //     .ToListAsync();
+        response.ExamClos = await _db.Database
+            .SqlQuery<ExamCloOption>($@"
+                SELECT e.exam_clo_id AS ExamCloId, c.clo_code AS CloCode, c.clo_statement AS CloStatement
+                FROM dbo.EXAM_CLO AS e
+                INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                WHERE e.course_exam_id = {context.Exam.CourseExamId}
+                ORDER BY c.clo_code")
             .ToListAsync();
 
         List<WorkspaceItemResponse> items = await BuildItemsAsync(actor, context, includeTrash: false);
@@ -129,7 +273,12 @@ public class PaperWorkspaceService
         response.MainQuestionCount = response.MainItems.Count;
         response.MainMarks = response.MainItems.Sum(i => i.Marks);
         response.MarksMatch = response.MainMarks == response.RequiredMarks;
-        response.TrashCount = await _db.PaperItems.AsNoTracking().CountAsync(i => i.PaperVersionId == versionId && i.Placement == Placements.Trash);
+        // ORIGINAL LINQ (kept for reference)
+        // response.TrashCount = await _db.PaperItems.AsNoTracking().CountAsync(i => i.PaperVersionId == versionId && i.Placement == Placements.Trash);
+        List<int> trashCounts = await _db.Database
+            .SqlQuery<int>($@"SELECT COUNT(*) AS Value FROM dbo.PAPER_ITEM WHERE paper_version_id = {versionId} AND placement = N'TRASH'")
+            .ToListAsync();
+        response.TrashCount = trashCounts[0];
         response.AssignmentsAvailable = await AssignmentsAvailableAsync();
         if (response.AssignmentsAvailable)
         {
@@ -152,27 +301,60 @@ public class PaperWorkspaceService
         VersionContext context = await LoadContextAsync(actor, versionId);
         await RequireReadAccessAsync(actor, context);
 
-        return await _db.DraftItemTrashes.AsNoTracking()
-            .Where(t => t.PaperItem.PaperVersionId == versionId)
-            .OrderByDescending(t => t.RemovedAt)
-            .Select(t => new TrashItemResponse
-            {
-                PaperItemId = t.PaperItemId,
-                Prompt = t.PaperItem.QuestionVersion.PromptText,
-                OriginalPlacement = t.OriginalPlacement,
-                RemovedAtUtc = DateTime.SpecifyKind(t.RemovedAt, DateTimeKind.Utc),
-                RemovedBy = t.RemovedByUser.FullName
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.DraftItemTrashes.AsNoTracking()
+        //     .Where(t => t.PaperItem.PaperVersionId == versionId)
+        //     .OrderByDescending(t => t.RemovedAt)
+        //     .Select(t => new TrashItemResponse
+        //     {
+        //         PaperItemId = t.PaperItemId,
+        //         Prompt = t.PaperItem.QuestionVersion.PromptText,
+        //         OriginalPlacement = t.OriginalPlacement,
+        //         RemovedAtUtc = DateTime.SpecifyKind(t.RemovedAt, DateTimeKind.Utc),
+        //         RemovedBy = t.RemovedByUser.FullName
+        //     })
+        //     .ToListAsync();
+        List<TrashItemResponse> trash = await _db.Database
+            .SqlQuery<TrashItemResponse>($@"
+                SELECT
+                    d.paper_item_id AS PaperItemId,
+                    q.prompt_text AS Prompt,
+                    d.original_placement AS OriginalPlacement,
+                    d.removed_at AS RemovedAtUtc,
+                    u.full_name AS RemovedBy
+                FROM dbo.DRAFT_ITEM_TRASH AS d
+                INNER JOIN dbo.PAPER_ITEM AS i ON i.paper_item_id = d.paper_item_id
+                INNER JOIN dbo.QUESTION_VERSION AS q ON q.question_version_id = i.question_version_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = d.removed_by_user_id
+                WHERE i.paper_version_id = {versionId}
+                ORDER BY d.removed_at DESC")
             .ToListAsync();
+
+        // * The database stores UTC; mark it so the JSON ends with Z
+        foreach (TrashItemResponse item in trash)
+        {
+            item.RemovedAtUtc = DateTime.SpecifyKind(item.RemovedAtUtc, DateTimeKind.Utc);
+        }
+
+        return trash;
     }
 
     public async Task<List<PaperVersionListItem>> GetVersionsAsync(ActorContext actor, int paperId)
     {
-        int? latestVersionId = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperId == paperId)
-            .OrderByDescending(v => v.RevisionNumber)
-            .Select(v => (int?)v.PaperVersionId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? latestVersionId = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperId == paperId)
+        //     .OrderByDescending(v => v.RevisionNumber)
+        //     .Select(v => (int?)v.PaperVersionId)
+        //     .FirstOrDefaultAsync();
+        List<int> latestRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) paper_version_id AS Value
+                FROM dbo.PAPER_VERSION
+                WHERE paper_id = {paperId}
+                ORDER BY revision_number DESC")
+            .ToListAsync();
+        int? latestVersionId = latestRows.Count > 0 ? latestRows[0] : null;
         if (latestVersionId == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "This paper has no draft yet.");
@@ -181,21 +363,45 @@ public class PaperWorkspaceService
         VersionContext context = await LoadContextAsync(actor, latestVersionId.Value);
         await RequireReadAccessAsync(actor, context);
 
-        var versions = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperId == paperId)
-            .OrderByDescending(v => v.RevisionNumber)
-            .Select(v => new { v.PaperVersionId, v.RevisionNumber, v.FrozenAt, v.RevisionReason, v.CreatedAt, v.CreatedByUser.FullName, v.BasedOnVersionId })
+        // ORIGINAL LINQ (kept for reference)
+        // var versions = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperId == paperId)
+        //     .OrderByDescending(v => v.RevisionNumber)
+        //     .Select(v => new { v.PaperVersionId, v.RevisionNumber, v.FrozenAt, v.RevisionReason, v.CreatedAt, v.CreatedByUser.FullName, v.BasedOnVersionId })
+        //     .ToListAsync();
+        List<VersionListRow> versions = await _db.Database
+            .SqlQuery<VersionListRow>($@"
+                SELECT
+                    v.paper_version_id AS PaperVersionId,
+                    v.revision_number AS RevisionNumber,
+                    v.frozen_at AS FrozenAt,
+                    v.revision_reason AS RevisionReason,
+                    v.created_at AS CreatedAt,
+                    u.full_name AS FullName,
+                    v.based_on_version_id AS BasedOnVersionId
+                FROM dbo.PAPER_VERSION AS v
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = v.created_by_user_id
+                WHERE v.paper_id = {paperId}
+                ORDER BY v.revision_number DESC")
             .ToListAsync();
         List<int> ids = versions.Select(v => v.PaperVersionId).ToList();
-        var summaries = await _db.VwPaperVersionSummaries.AsNoTracking()
-            .Where(s => ids.Contains(s.PaperVersionId))
-            .Select(s => new { s.PaperVersionId, s.MainQuestionCount, s.AddedMarks })
+        // ORIGINAL LINQ (kept for reference)
+        // var summaries = await _db.VwPaperVersionSummaries.AsNoTracking()
+        //     .Where(s => ids.Contains(s.PaperVersionId))
+        //     .Select(s => new { s.PaperVersionId, s.MainQuestionCount, s.AddedMarks })
+        //     .ToListAsync();
+        string idsJson = JsonSerializer.Serialize(ids);
+        List<VersionSummaryRow> summaries = await _db.Database
+            .SqlQuery<VersionSummaryRow>($@"
+                SELECT paper_version_id AS PaperVersionId, main_question_count AS MainQuestionCount, added_marks AS AddedMarks
+                FROM dbo.vw_PaperVersionSummary
+                WHERE paper_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({idsJson}))")
             .ToListAsync();
 
         List<PaperVersionListItem> list = new List<PaperVersionListItem>();
-        foreach (var version in versions)
+        foreach (VersionListRow version in versions)
         {
-            var summary = summaries.FirstOrDefault(s => s.PaperVersionId == version.PaperVersionId);
+            VersionSummaryRow? summary = summaries.FirstOrDefault(s => s.PaperVersionId == version.PaperVersionId);
             list.Add(new PaperVersionListItem
             {
                 PaperVersionId = version.PaperVersionId,
@@ -216,36 +422,75 @@ public class PaperWorkspaceService
     // * Every saved revision of one question
     public async Task<List<QuestionRevisionResponse>> GetQuestionHistoryAsync(ActorContext actor, int questionVersionId)
     {
-        var question = await _db.QuestionVersions.AsNoTracking()
-            .Where(v => v.QuestionVersionId == questionVersionId)
-            .Select(v => new { v.QuestionId, v.Question.PaperId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var question = await _db.QuestionVersions.AsNoTracking()
+        //     .Where(v => v.QuestionVersionId == questionVersionId)
+        //     .Select(v => new { v.QuestionId, v.Question.PaperId })
+        //     .FirstOrDefaultAsync();
+        List<QuestionOwnerRow> questionRows = await _db.Database
+            .SqlQuery<QuestionOwnerRow>($@"
+                SELECT TOP (1) v.question_id AS QuestionId, q.paper_id AS PaperId
+                FROM dbo.QUESTION_VERSION AS v
+                INNER JOIN dbo.QUESTION AS q ON q.question_id = v.question_id
+                WHERE v.question_version_id = {questionVersionId}")
+            .ToListAsync();
+        QuestionOwnerRow? question = questionRows.Count > 0 ? questionRows[0] : null;
         if (question == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found.");
         }
 
-        int latestVersionId = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperId == question.PaperId)
-            .OrderByDescending(v => v.RevisionNumber)
-            .Select(v => v.PaperVersionId)
-            .FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int latestVersionId = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperId == question.PaperId)
+        //     .OrderByDescending(v => v.RevisionNumber)
+        //     .Select(v => v.PaperVersionId)
+        //     .FirstAsync();
+        List<int> latestRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) paper_version_id AS Value
+                FROM dbo.PAPER_VERSION
+                WHERE paper_id = {question.PaperId}
+                ORDER BY revision_number DESC")
+            .ToListAsync();
+        int latestVersionId = latestRows.First();
         VersionContext context = await LoadContextAsync(actor, latestVersionId);
         await RequireReadAccessAsync(actor, context);
 
-        return await _db.QuestionVersions.AsNoTracking()
-            .Where(v => v.QuestionId == question.QuestionId)
-            .OrderByDescending(v => v.RevisionNumber)
-            .Select(v => new QuestionRevisionResponse
-            {
-                QuestionVersionId = v.QuestionVersionId,
-                RevisionNumber = v.RevisionNumber,
-                Prompt = v.PromptText,
-                Difficulty = v.Difficulty,
-                CreatedAtUtc = DateTime.SpecifyKind(v.CreatedAt, DateTimeKind.Utc),
-                CreatedBy = v.CreatedByUser.FullName
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.QuestionVersions.AsNoTracking()
+        //     .Where(v => v.QuestionId == question.QuestionId)
+        //     .OrderByDescending(v => v.RevisionNumber)
+        //     .Select(v => new QuestionRevisionResponse
+        //     {
+        //         QuestionVersionId = v.QuestionVersionId,
+        //         RevisionNumber = v.RevisionNumber,
+        //         Prompt = v.PromptText,
+        //         Difficulty = v.Difficulty,
+        //         CreatedAtUtc = DateTime.SpecifyKind(v.CreatedAt, DateTimeKind.Utc),
+        //         CreatedBy = v.CreatedByUser.FullName
+        //     })
+        //     .ToListAsync();
+        List<QuestionRevisionResponse> history = await _db.Database
+            .SqlQuery<QuestionRevisionResponse>($@"
+                SELECT
+                    v.question_version_id AS QuestionVersionId,
+                    v.revision_number AS RevisionNumber,
+                    v.prompt_text AS Prompt,
+                    v.difficulty AS Difficulty,
+                    v.created_at AS CreatedAtUtc,
+                    u.full_name AS CreatedBy
+                FROM dbo.QUESTION_VERSION AS v
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = v.created_by_user_id
+                WHERE v.question_id = {question.QuestionId}
+                ORDER BY v.revision_number DESC")
             .ToListAsync();
+        foreach (QuestionRevisionResponse revision in history)
+        {
+            revision.CreatedAtUtc = DateTime.SpecifyKind(revision.CreatedAtUtc, DateTimeKind.Utc);
+        }
+
+        return history;
     }
 
     // ---------- Questions ----------
@@ -407,17 +652,31 @@ public class PaperWorkspaceService
     // * Positions still waiting for their question, in paper order
     public async Task<List<QuestionAssignmentResponse>> GetOpenAssignmentsAsync(ActorContext actor, int paperId)
     {
-        return await _db.QuestionAssignments.AsNoTracking()
-            .Where(a => a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null)
-            .OrderBy(a => a.SortOrder)
-            .Select(a => new QuestionAssignmentResponse
-            {
-                QuestionAssignmentId = a.QuestionAssignmentId,
-                SortOrder = a.SortOrder,
-                TeacherUserId = a.AssignedToUserId,
-                TeacherName = a.AssignedToUser.FullName,
-                IsMine = a.AssignedToUserId == actor.UserId
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.QuestionAssignments.AsNoTracking()
+        //     .Where(a => a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null)
+        //     .OrderBy(a => a.SortOrder)
+        //     .Select(a => new QuestionAssignmentResponse
+        //     {
+        //         QuestionAssignmentId = a.QuestionAssignmentId,
+        //         SortOrder = a.SortOrder,
+        //         TeacherUserId = a.AssignedToUserId,
+        //         TeacherName = a.AssignedToUser.FullName,
+        //         IsMine = a.AssignedToUserId == actor.UserId
+        //     })
+        //     .ToListAsync();
+        return await _db.Database
+            .SqlQuery<QuestionAssignmentResponse>($@"
+                SELECT
+                    a.question_assignment_id AS QuestionAssignmentId,
+                    a.sort_order AS SortOrder,
+                    a.assigned_to_user_id AS TeacherUserId,
+                    u.full_name AS TeacherName,
+                    CAST(CASE WHEN a.assigned_to_user_id = {actor.UserId} THEN 1 ELSE 0 END AS bit) AS IsMine
+                FROM dbo.QUESTION_ASSIGNMENT AS a
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = a.assigned_to_user_id
+                WHERE a.paper_id = {paperId} AND a.question_id IS NULL AND a.cancelled_at IS NULL
+                ORDER BY a.sort_order")
             .ToListAsync();
     }
 
@@ -447,9 +706,17 @@ public class PaperWorkspaceService
             return new HashSet<int>();
         }
 
-        List<int> ids = await _db.QuestionAssignments.AsNoTracking()
-            .Where(a => a.PaperId == paperId && a.AssignedToUserId == actor.UserId && a.QuestionId != null && a.CancelledAt == null)
-            .Select(a => a.QuestionId!.Value)
+        // ORIGINAL LINQ (kept for reference)
+        // List<int> ids = await _db.QuestionAssignments.AsNoTracking()
+        //     .Where(a => a.PaperId == paperId && a.AssignedToUserId == actor.UserId && a.QuestionId != null && a.CancelledAt == null)
+        //     .Select(a => a.QuestionId!.Value)
+        //     .ToListAsync();
+        List<int> ids = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT question_id AS Value
+                FROM dbo.QUESTION_ASSIGNMENT
+                WHERE paper_id = {paperId} AND assigned_to_user_id = {actor.UserId}
+                    AND question_id IS NOT NULL AND cancelled_at IS NULL")
             .ToListAsync();
         return ids.ToHashSet();
     }
@@ -704,10 +971,22 @@ public class PaperWorkspaceService
         await RequireReadAccessAsync(actor, context);
 
         // ? The image must belong to a question of this version (as usp_GetQuestionAttachments returns them)
-        var file = await _db.QuestionAttachments.AsNoTracking()
-            .Where(a => a.AttachmentId == attachmentId && _db.PaperItems.Any(i => i.PaperVersionId == versionId && i.QuestionVersionId == a.QuestionVersionId))
-            .Select(a => new { a.FileAsset.StorageKey, a.FileAsset.MimeType, a.FileAsset.OriginalName })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var file = await _db.QuestionAttachments.AsNoTracking()
+        //     .Where(a => a.AttachmentId == attachmentId && _db.PaperItems.Any(i => i.PaperVersionId == versionId && i.QuestionVersionId == a.QuestionVersionId))
+        //     .Select(a => new { a.FileAsset.StorageKey, a.FileAsset.MimeType, a.FileAsset.OriginalName })
+        //     .FirstOrDefaultAsync();
+        List<AttachmentFileRow> fileRows = await _db.Database
+            .SqlQuery<AttachmentFileRow>($@"
+                SELECT TOP (1) f.storage_key AS StorageKey, f.mime_type AS MimeType, f.original_name AS OriginalName
+                FROM dbo.QUESTION_ATTACHMENT AS a
+                INNER JOIN dbo.FILE_ASSET AS f ON f.file_asset_id = a.file_asset_id
+                WHERE a.attachment_id = {attachmentId}
+                    AND EXISTS (
+                        SELECT 1 FROM dbo.PAPER_ITEM AS i
+                        WHERE i.paper_version_id = {versionId} AND i.question_version_id = a.question_version_id)")
+            .ToListAsync();
+        AttachmentFileRow? file = fileRows.Count > 0 ? fileRows[0] : null;
         if (file == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Image not found in this paper version.");
@@ -1062,45 +1341,118 @@ public class PaperWorkspaceService
 
     private async Task<List<WorkspaceItemResponse>> BuildItemsAsync(ActorContext actor, VersionContext context, bool includeTrash)
     {
-        var items = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == context.PaperVersionId && (includeTrash || i.Placement != Placements.Trash))
-            .Select(i => new
-            {
-                i.PaperItemId,
-                i.Placement,
-                i.SortOrder,
-                i.DisplayNumber,
-                i.QuestionVersionId,
-                i.QuestionVersion.QuestionId,
-                i.QuestionVersion.RevisionNumber,
-                i.QuestionVersion.PromptText,
-                i.QuestionVersion.Difficulty,
-                i.QuestionVersion.Question.AuthorUserId,
-                AuthorName = i.QuestionVersion.Question.AuthorUser.FullName
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var items = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == context.PaperVersionId && (includeTrash || i.Placement != Placements.Trash))
+        //     .Select(i => new
+        //     {
+        //         i.PaperItemId,
+        //         i.Placement,
+        //         i.SortOrder,
+        //         i.DisplayNumber,
+        //         i.QuestionVersionId,
+        //         i.QuestionVersion.QuestionId,
+        //         i.QuestionVersion.RevisionNumber,
+        //         i.QuestionVersion.PromptText,
+        //         i.QuestionVersion.Difficulty,
+        //         i.QuestionVersion.Question.AuthorUserId,
+        //         AuthorName = i.QuestionVersion.Question.AuthorUser.FullName
+        //     })
+        //     .ToListAsync();
+        int includeTrashFlag = includeTrash ? 1 : 0;
+        List<ItemRow> items = await _db.Database
+            .SqlQuery<ItemRow>($@"
+                SELECT
+                    i.paper_item_id AS PaperItemId,
+                    i.placement AS Placement,
+                    i.sort_order AS SortOrder,
+                    i.display_number AS DisplayNumber,
+                    i.question_version_id AS QuestionVersionId,
+                    v.question_id AS QuestionId,
+                    v.revision_number AS RevisionNumber,
+                    v.prompt_text AS PromptText,
+                    v.difficulty AS Difficulty,
+                    q.author_user_id AS AuthorUserId,
+                    u.full_name AS AuthorName
+                FROM dbo.PAPER_ITEM AS i
+                INNER JOIN dbo.QUESTION_VERSION AS v ON v.question_version_id = i.question_version_id
+                INNER JOIN dbo.QUESTION AS q ON q.question_id = v.question_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = q.author_user_id
+                WHERE i.paper_version_id = {context.PaperVersionId}
+                    AND ({includeTrashFlag} = 1 OR i.placement <> N'TRASH')")
             .ToListAsync();
         List<int> questionVersionIds = items.Select(i => i.QuestionVersionId).ToList();
         HashSet<int> assignedToMe = context.IsContributor ? await GetAssignedQuestionIdsAsync(actor, context.PaperId) : new HashSet<int>();
 
-        var parts = await _db.QuestionParts.AsNoTracking()
-            .Where(p => questionVersionIds.Contains(p.QuestionVersionId))
-            .OrderBy(p => p.PartOrder)
-            .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.ParentPartId, p.PartKind, p.PartLabel, p.PartOrder, p.PartText, p.TopicId, TopicTitle = p.Topic == null ? null : p.Topic.TopicTitle, p.Marks, p.Difficulty })
+        // ORIGINAL LINQ (kept for reference)
+        // var parts = await _db.QuestionParts.AsNoTracking()
+        //     .Where(p => questionVersionIds.Contains(p.QuestionVersionId))
+        //     .OrderBy(p => p.PartOrder)
+        //     .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.ParentPartId, p.PartKind, p.PartLabel, p.PartOrder, p.PartText, p.TopicId, TopicTitle = p.Topic == null ? null : p.Topic.TopicTitle, p.Marks, p.Difficulty })
+        //     .ToListAsync();
+        string questionVersionIdsJson = JsonSerializer.Serialize(questionVersionIds);
+        List<PartRow> parts = await _db.Database
+            .SqlQuery<PartRow>($@"
+                SELECT
+                    p.question_part_id AS QuestionPartId,
+                    p.question_version_id AS QuestionVersionId,
+                    p.parent_part_id AS ParentPartId,
+                    p.part_kind AS PartKind,
+                    p.part_label AS PartLabel,
+                    p.part_order AS PartOrder,
+                    p.part_text AS PartText,
+                    p.topic_id AS TopicId,
+                    t.topic_title AS TopicTitle,
+                    p.marks AS Marks,
+                    p.difficulty AS Difficulty
+                FROM dbo.QUESTION_PART AS p
+                LEFT JOIN dbo.TOPIC AS t ON t.topic_id = p.topic_id
+                WHERE p.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))
+                ORDER BY p.part_order")
             .ToListAsync();
         Dictionary<int, int> partKeys = parts.ToDictionary(p => p.QuestionPartId, p => p.PartOrder);
 
-        var mappings = await _db.CloMappings.AsNoTracking()
-            .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
-            .Select(m => new { m.MappingId, m.QuestionVersionId, m.QuestionPartId, m.ExamCloId, m.ExamClo.Clo.CloCode })
+        // ORIGINAL LINQ (kept for reference)
+        // var mappings = await _db.CloMappings.AsNoTracking()
+        //     .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
+        //     .Select(m => new { m.MappingId, m.QuestionVersionId, m.QuestionPartId, m.ExamCloId, m.ExamClo.Clo.CloCode })
+        //     .ToListAsync();
+        List<MappingRow> mappings = await _db.Database
+            .SqlQuery<MappingRow>($@"
+                SELECT
+                    m.mapping_id AS MappingId,
+                    m.question_version_id AS QuestionVersionId,
+                    m.question_part_id AS QuestionPartId,
+                    m.exam_clo_id AS ExamCloId,
+                    c.clo_code AS CloCode
+                FROM dbo.CLO_MAPPING AS m
+                INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                WHERE m.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))")
             .ToListAsync();
-        var attachments = await _db.QuestionAttachments.AsNoTracking()
-            .Where(a => questionVersionIds.Contains(a.QuestionVersionId))
-            .OrderBy(a => a.DisplayOrder).ThenBy(a => a.AttachmentId)
-            .Select(a => new { a.AttachmentId, a.QuestionVersionId, a.QuestionPartId, a.DisplayOrder, a.FileAsset.OriginalName, a.FileAsset.MimeType })
+        // ORIGINAL LINQ (kept for reference)
+        // var attachments = await _db.QuestionAttachments.AsNoTracking()
+        //     .Where(a => questionVersionIds.Contains(a.QuestionVersionId))
+        //     .OrderBy(a => a.DisplayOrder).ThenBy(a => a.AttachmentId)
+        //     .Select(a => new { a.AttachmentId, a.QuestionVersionId, a.QuestionPartId, a.DisplayOrder, a.FileAsset.OriginalName, a.FileAsset.MimeType })
+        //     .ToListAsync();
+        List<AttachmentRow> attachments = await _db.Database
+            .SqlQuery<AttachmentRow>($@"
+                SELECT
+                    a.attachment_id AS AttachmentId,
+                    a.question_version_id AS QuestionVersionId,
+                    a.question_part_id AS QuestionPartId,
+                    a.display_order AS DisplayOrder,
+                    f.original_name AS OriginalName,
+                    f.mime_type AS MimeType
+                FROM dbo.QUESTION_ATTACHMENT AS a
+                INNER JOIN dbo.FILE_ASSET AS f ON f.file_asset_id = a.file_asset_id
+                WHERE a.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))
+                ORDER BY a.display_order, a.attachment_id")
             .ToListAsync();
 
         List<WorkspaceItemResponse> result = new List<WorkspaceItemResponse>();
-        foreach (var item in items)
+        foreach (ItemRow item in items)
         {
             WorkspaceItemResponse response = new WorkspaceItemResponse();
             response.PaperItemId = item.PaperItemId;
@@ -1117,7 +1469,7 @@ public class PaperWorkspaceService
             bool ownExtra = item.AuthorUserId == actor.UserId && item.Placement == Placements.Extra;
             response.CanEdit = context.IsEditable && (context.IsSetter || (context.IsContributor && (ownExtra || assignedToMe.Contains(item.QuestionId))));
 
-            foreach (var part in parts.Where(p => p.QuestionVersionId == item.QuestionVersionId))
+            foreach (PartRow part in parts.Where(p => p.QuestionVersionId == item.QuestionVersionId))
             {
                 response.Parts.Add(new WorkspacePartResponse
                 {
