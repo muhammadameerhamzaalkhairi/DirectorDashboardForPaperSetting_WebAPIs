@@ -157,7 +157,15 @@ public class StaffDirectoryService
     // * Data Cell corrects imported details through dbo.usp_UpdateStaffDetails (no roles, no passwords)
     public async Task<StaffSummaryResponse> UpdateDetailsAsync(int actorId, int userId, UpdateStaffDetailsRequest request)
     {
-        bool exists = await _db.AppUsers.AsNoTracking().AnyAsync(user => user.UserId == userId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool exists = await _db.AppUsers.AsNoTracking().AnyAsync(user => user.UserId == userId);
+        List<bool> existsRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.APP_USER WHERE user_id = {userId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool exists = existsRows[0];
         if (!exists)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Staff account not found.");
@@ -165,7 +173,15 @@ public class StaffDirectoryService
 
         // ! Email is the sign-in name, so it must stay unique
         string email = request.Email.Trim();
-        bool emailTaken = await _db.AppUsers.AsNoTracking().AnyAsync(user => user.Email == email && user.UserId != userId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool emailTaken = await _db.AppUsers.AsNoTracking().AnyAsync(user => user.Email == email && user.UserId != userId);
+        List<bool> emailRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.APP_USER WHERE email = {email} AND user_id <> {userId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool emailTaken = emailRows[0];
         if (emailTaken)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, $"{email} is already used by another staff account.");
