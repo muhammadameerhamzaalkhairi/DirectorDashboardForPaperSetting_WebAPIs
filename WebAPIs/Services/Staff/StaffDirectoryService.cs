@@ -23,37 +23,66 @@ public class StaffDirectoryService
     // * Staff with their active roles; search matches name, staff number or email
     public async Task<List<StaffSummaryResponse>> GetStaffAsync(string? search, bool includeInactive)
     {
-        var query = _db.AppUsers.AsNoTracking().AsQueryable();
-        if (!includeInactive)
-        {
-            query = query.Where(user => user.IsActive);
-        }
+        // ORIGINAL LINQ (kept for reference)
+        // var query = _db.AppUsers.AsNoTracking().AsQueryable();
+        // if (!includeInactive)
+        // {
+        //     query = query.Where(user => user.IsActive);
+        // }
+        //
+        // string text = (search ?? "").Trim();
+        // if (text.Length > 0)
+        // {
+        //     query = query.Where(user => user.FullName.Contains(text) || user.StaffNumber.Contains(text) || user.Email.Contains(text));
+        // }
+        //
+        // // ! Only display columns are selected; the password hash is never read
+        // var people = await query
+        //     .OrderBy(user => user.FullName)
+        //     .Select(user => new
+        //     {
+        //         user.UserId,
+        //         user.StaffNumber,
+        //         user.FullName,
+        //         user.Email,
+        //         user.Designation,
+        //         DepartmentCode = user.HomeDepartment == null ? null : user.HomeDepartment.DepartmentCode,
+        //         user.IsActive,
+        //         HasPhoto = user.ProfilePhotoFileAssetId != null
+        //     })
+        //     .ToListAsync();
 
         string text = (search ?? "").Trim();
-        if (text.Length > 0)
-        {
-            query = query.Where(user => user.FullName.Contains(text) || user.StaffNumber.Contains(text) || user.Email.Contains(text));
-        }
+        bool hasSearch = text.Length > 0;
+
+        // * "Contains" search: %text%, with LIKE's special characters treated as ordinary characters
+        string pattern = "%" + EscapeForLike(text) + "%";
 
         // ! Only display columns are selected; the password hash is never read
-        var people = await query
-            .OrderBy(user => user.FullName)
-            .Select(user => new
-            {
-                user.UserId,
-                user.StaffNumber,
-                user.FullName,
-                user.Email,
-                user.Designation,
-                DepartmentCode = user.HomeDepartment == null ? null : user.HomeDepartment.DepartmentCode,
-                user.IsActive,
-                HasPhoto = user.ProfilePhotoFileAssetId != null
-            })
+        List<StaffRow> people = await _db.Database
+            .SqlQuery<StaffRow>($@"
+                SELECT
+                    u.user_id AS UserId,
+                    u.staff_number AS StaffNumber,
+                    u.full_name AS FullName,
+                    u.email AS Email,
+                    u.designation AS Designation,
+                    d.department_code AS DepartmentCode,
+                    u.is_active AS IsActive,
+                    CAST(CASE WHEN u.profile_photo_file_asset_id IS NULL THEN 0 ELSE 1 END AS bit) AS HasPhoto
+                FROM dbo.APP_USER AS u
+                LEFT JOIN dbo.DEPARTMENT AS d ON d.department_id = u.home_department_id
+                WHERE ({includeInactive} = 1 OR u.is_active = 1)
+                    AND ({hasSearch} = 0
+                        OR u.full_name LIKE {pattern} ESCAPE N'\'
+                        OR u.staff_number LIKE {pattern} ESCAPE N'\'
+                        OR u.email LIKE {pattern} ESCAPE N'\')
+                ORDER BY u.full_name")
             .ToListAsync();
 
         Dictionary<int, List<StaffRoleResponse>> rolesByUser = await GetActiveRolesByUserAsync();
         List<StaffSummaryResponse> staff = new List<StaffSummaryResponse>();
-        foreach (var person in people)
+        foreach (StaffRow person in people)
         {
             StaffSummaryResponse summary = new StaffSummaryResponse();
             summary.UserId = person.UserId;
@@ -80,17 +109,33 @@ public class StaffDirectoryService
 
     private async Task<Dictionary<int, List<StaffRoleResponse>>> GetActiveRolesByUserAsync(int? onlyUserId = null)
     {
-        var rows = await (
-            from role in _db.VwActiveUserRoles.AsNoTracking()
-            join department in _db.Departments.AsNoTracking() on role.DepartmentId equals (int?)department.DepartmentId into departments
-            from department in departments.DefaultIfEmpty()
-            where onlyUserId == null || role.UserId == onlyUserId
-            orderby role.UserRoleId
-            select new { role.UserId, role.UserRoleId, role.RoleCode, role.DepartmentId, DepartmentCode = department == null ? null : department.DepartmentCode }
-        ).ToListAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var rows = await (
+        //     from role in _db.VwActiveUserRoles.AsNoTracking()
+        //     join department in _db.Departments.AsNoTracking() on role.DepartmentId equals (int?)department.DepartmentId into departments
+        //     from department in departments.DefaultIfEmpty()
+        //     where onlyUserId == null || role.UserId == onlyUserId
+        //     orderby role.UserRoleId
+        //     select new { role.UserId, role.UserRoleId, role.RoleCode, role.DepartmentId, DepartmentCode = department == null ? null : department.DepartmentCode }
+        // ).ToListAsync();
+        bool allUsers = onlyUserId == null;
+        int userId = onlyUserId ?? 0;
+        List<StaffRoleRow> rows = await _db.Database
+            .SqlQuery<StaffRoleRow>($@"
+                SELECT
+                    r.user_id AS UserId,
+                    r.user_role_id AS UserRoleId,
+                    r.role_code AS RoleCode,
+                    r.department_id AS DepartmentId,
+                    d.department_code AS DepartmentCode
+                FROM dbo.vw_ActiveUserRole AS r
+                LEFT JOIN dbo.DEPARTMENT AS d ON d.department_id = r.department_id
+                WHERE ({allUsers} = 1 OR r.user_id = {userId})
+                ORDER BY r.user_role_id")
+            .ToListAsync();
 
         Dictionary<int, List<StaffRoleResponse>> rolesByUser = new Dictionary<int, List<StaffRoleResponse>>();
-        foreach (var row in rows)
+        foreach (StaffRoleRow row in rows)
         {
             if (!rolesByUser.ContainsKey(row.UserId))
             {
@@ -143,5 +188,45 @@ public class StaffDirectoryService
     {
         string text = (value ?? "").Trim();
         return text.Length == 0 ? DBNull.Value : text;
+    }
+
+    // * Make %, _, [ and \ match themselves inside LIKE ... ESCAPE N'\'
+    private static string EscapeForLike(string text)
+    {
+        return text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_").Replace("[", "\\[");
+    }
+
+    // * One row of the staff list
+    private class StaffRow
+    {
+        public int UserId { get; set; }
+
+        public string StaffNumber { get; set; } = null!;
+
+        public string FullName { get; set; } = null!;
+
+        public string Email { get; set; } = null!;
+
+        public string? Designation { get; set; }
+
+        public string? DepartmentCode { get; set; }
+
+        public bool IsActive { get; set; }
+
+        public bool HasPhoto { get; set; }
+    }
+
+    // * One active role of one user
+    private class StaffRoleRow
+    {
+        public int UserId { get; set; }
+
+        public int UserRoleId { get; set; }
+
+        public string RoleCode { get; set; } = null!;
+
+        public int? DepartmentId { get; set; }
+
+        public string? DepartmentCode { get; set; }
     }
 }
