@@ -78,7 +78,12 @@ public class SimilarityService
 
     public async Task<SimilarityReportResponse> GetReportAsync(ActorContext actor, int runId)
     {
-        int? versionId = await _db.SimilarityRuns.AsNoTracking().Where(r => r.SimilarityRunId == runId).Select(r => (int?)r.PaperVersionId).FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? versionId = await _db.SimilarityRuns.AsNoTracking().Where(r => r.SimilarityRunId == runId).Select(r => (int?)r.PaperVersionId).FirstOrDefaultAsync();
+        List<int> versionIds = await _db.Database
+            .SqlQuery<int>($@"SELECT TOP (1) paper_version_id AS Value FROM dbo.SIMILARITY_RUN WHERE similarity_run_id = {runId}")
+            .ToListAsync();
+        int? versionId = versionIds.Count > 0 ? versionIds[0] : null;
         if (versionId == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Similarity check not found.");
@@ -102,14 +107,27 @@ public class SimilarityService
             FROM dbo.SIMILARITY_RUN sr JOIN dbo.PAPER_VERSION v ON v.paper_version_id = sr.paper_version_id
             WHERE sr.paper_version_id = {versionId}").ToListAsync();
 
-        var runs = await _db.SimilarityRuns.AsNoTracking()
-            .Where(r => r.PaperVersionId == versionId)
-            .OrderByDescending(r => r.SimilarityRunId)
-            .Select(r => new { r.SimilarityRunId, r.MatchMode, r.RunStatus, r.OverallPercent, r.ComputedAt })
+        // ORIGINAL LINQ (kept for reference)
+        // var runs = await _db.SimilarityRuns.AsNoTracking()
+        //     .Where(r => r.PaperVersionId == versionId)
+        //     .OrderByDescending(r => r.SimilarityRunId)
+        //     .Select(r => new { r.SimilarityRunId, r.MatchMode, r.RunStatus, r.OverallPercent, r.ComputedAt })
+        //     .ToListAsync();
+        List<RunRow> runs = await _db.Database
+            .SqlQuery<RunRow>($@"
+                SELECT
+                    similarity_run_id AS SimilarityRunId,
+                    match_mode AS MatchMode,
+                    run_status AS RunStatus,
+                    overall_percent AS OverallPercent,
+                    computed_at AS ComputedAt
+                FROM dbo.SIMILARITY_RUN
+                WHERE paper_version_id = {versionId}
+                ORDER BY similarity_run_id DESC")
             .ToListAsync();
 
         List<SimilarityRunSummary> list = new List<SimilarityRunSummary>();
-        foreach (var run in runs)
+        foreach (RunRow run in runs)
         {
             list.Add(new SimilarityRunSummary
             {
@@ -123,6 +141,20 @@ public class SimilarityService
         }
 
         return list;
+    }
+
+    // * One row of the earlier-checks list
+    private class RunRow
+    {
+        public int SimilarityRunId { get; set; }
+
+        public string MatchMode { get; set; } = null!;
+
+        public string RunStatus { get; set; } = null!;
+
+        public decimal? OverallPercent { get; set; }
+
+        public DateTime? ComputedAt { get; set; }
     }
 
     // * Three result sets: header, score per source paper, matched question pairs
