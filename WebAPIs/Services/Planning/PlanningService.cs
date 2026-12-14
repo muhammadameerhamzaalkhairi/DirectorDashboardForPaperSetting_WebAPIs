@@ -45,20 +45,41 @@ public class PlanningService
             return new List<CourseExamSummaryResponse>();
         }
 
-        IQueryable<VwCourseExam> query = _db.VwCourseExams.AsNoTracking().Where(e => e.SessionId == session);
+        // ORIGINAL LINQ (kept for reference)
+        // IQueryable<VwCourseExam> query = _db.VwCourseExams.AsNoTracking().Where(e => e.SessionId == session);
+        //
+        // // ! Each role sees only its own scope
+        // if (actor.IsRole(RoleCodes.Hod) && actor.DepartmentId != null)
+        // {
+        //     query = query.Where(e => e.LeadDepartmentId == actor.DepartmentId);
+        // }
+        // else if (actor.IsRole(RoleCodes.Teacher))
+        // {
+        //     int teacherId = actor.UserId;
+        //     query = query.Where(e => _db.VwRequiredCoverages.Any(r => r.CourseExamId == e.CourseExamId && r.TeacherUserId == teacherId));
+        // }
+        //
+        // List<VwCourseExam> exams = await query.OrderBy(e => e.CourseCode).ThenBy(e => e.ExamType).ToListAsync();
 
-        // ! Each role sees only its own scope
-        if (actor.IsRole(RoleCodes.Hod) && actor.DepartmentId != null)
-        {
-            query = query.Where(e => e.LeadDepartmentId == actor.DepartmentId);
-        }
-        else if (actor.IsRole(RoleCodes.Teacher))
-        {
-            int teacherId = actor.UserId;
-            query = query.Where(e => _db.VwRequiredCoverages.Any(r => r.CourseExamId == e.CourseExamId && r.TeacherUserId == teacherId));
-        }
-
-        List<VwCourseExam> exams = await query.OrderBy(e => e.CourseCode).ThenBy(e => e.ExamType).ToListAsync();
+        // ! Each role sees only its own scope: an HOD their department, a teacher the courses they teach
+        bool onlyDepartment = actor.IsRole(RoleCodes.Hod) && actor.DepartmentId != null;
+        bool onlyTaught = !onlyDepartment && actor.IsRole(RoleCodes.Teacher);
+        List<VwCourseExam> exams = await _db.VwCourseExams
+            .FromSqlInterpolated($@"
+                SELECT
+                    e.course_exam_id, e.offering_id, e.course_id, e.course_code, e.course_title,
+                    e.session_id, e.session_name, e.exam_cycle_id, e.exam_type, e.lead_department_id,
+                    e.outline_id, e.required_marks, e.duration_minutes, e.scope_locked_at
+                FROM dbo.vw_CourseExam AS e
+                WHERE e.session_id = {session}
+                    AND ({onlyDepartment} = 0 OR e.lead_department_id = {actor.DepartmentId})
+                    AND ({onlyTaught} = 0 OR EXISTS (
+                        SELECT 1
+                        FROM dbo.vw_RequiredCoverage AS r
+                        WHERE r.course_exam_id = e.course_exam_id AND r.teacher_user_id = {actor.UserId}))
+                ORDER BY e.course_code, e.exam_type")
+            .AsNoTracking()
+            .ToListAsync();
         return await BuildSummariesAsync(exams);
     }
 
@@ -290,7 +311,16 @@ public class PlanningService
     private async Task<VwCourseExam> GetExamForTeacherAsync(ActorContext actor, int examId)
     {
         VwCourseExam exam = await FindExamAsync(examId);
-        bool teaches = await _db.VwRequiredCoverages.AsNoTracking().AnyAsync(r => r.CourseExamId == examId && r.TeacherUserId == actor.UserId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool teaches = await _db.VwRequiredCoverages.AsNoTracking().AnyAsync(r => r.CourseExamId == examId && r.TeacherUserId == actor.UserId);
+        List<bool> teachesRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.vw_RequiredCoverage
+                    WHERE course_exam_id = {examId} AND teacher_user_id = {actor.UserId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool teaches = teachesRows[0];
         if (!teaches)
         {
             throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, $"You do not teach {exam.CourseCode}.");
@@ -318,7 +348,19 @@ public class PlanningService
 
     private async Task<VwCourseExam> FindExamAsync(int examId)
     {
-        VwCourseExam? exam = await _db.VwCourseExams.AsNoTracking().FirstOrDefaultAsync(e => e.CourseExamId == examId);
+        // ORIGINAL LINQ (kept for reference)
+        // VwCourseExam? exam = await _db.VwCourseExams.AsNoTracking().FirstOrDefaultAsync(e => e.CourseExamId == examId);
+        List<VwCourseExam> examRows = await _db.VwCourseExams
+            .FromSqlInterpolated($@"
+                SELECT TOP (1)
+                    course_exam_id, offering_id, course_id, course_code, course_title,
+                    session_id, session_name, exam_cycle_id, exam_type, lead_department_id,
+                    outline_id, required_marks, duration_minutes, scope_locked_at
+                FROM dbo.vw_CourseExam
+                WHERE course_exam_id = {examId}")
+            .AsNoTracking()
+            .ToListAsync();
+        VwCourseExam? exam = examRows.Count > 0 ? examRows[0] : null;
         if (exam == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Course exam not found.");
@@ -377,22 +419,45 @@ public class PlanningService
     // * CLOs of the exam's outline with proposals and confirmation
     private async Task<List<ExamCloResponse>> BuildCloListAsync(VwCourseExam exam, int? currentTeacherId)
     {
-        var clos = await _db.Clos.AsNoTracking()
-            .Where(c => c.OutlineId == exam.OutlineId)
-            .OrderBy(c => c.CloCode)
-            .Select(c => new { c.CloId, c.CloCode, c.CloStatement })
+        // ORIGINAL LINQ (kept for reference)
+        // var clos = await _db.Clos.AsNoTracking()
+        //     .Where(c => c.OutlineId == exam.OutlineId)
+        //     .OrderBy(c => c.CloCode)
+        //     .Select(c => new { c.CloId, c.CloCode, c.CloStatement })
+        //     .ToListAsync();
+        // var proposals = await _db.TeacherExamClos.AsNoTracking()
+        //     .Where(p => p.CourseExamId == exam.CourseExamId)
+        //     .Select(p => new { p.CloId, p.TeacherUserId, p.TeacherUser.FullName })
+        //     .ToListAsync();
+        // HashSet<int> confirmed = (await _db.ExamClos.AsNoTracking()
+        //     .Where(e => e.CourseExamId == exam.CourseExamId)
+        //     .Select(e => e.CloId)
+        //     .ToListAsync()).ToHashSet();
+        List<CloRow> clos = await _db.Database
+            .SqlQuery<CloRow>($@"
+                SELECT clo_id AS CloId, clo_code AS CloCode, clo_statement AS CloStatement
+                FROM dbo.CLO
+                WHERE outline_id = {exam.OutlineId}
+                ORDER BY clo_code")
             .ToListAsync();
-        var proposals = await _db.TeacherExamClos.AsNoTracking()
-            .Where(p => p.CourseExamId == exam.CourseExamId)
-            .Select(p => new { p.CloId, p.TeacherUserId, p.TeacherUser.FullName })
+        List<ProposalRow> proposals = await _db.Database
+            .SqlQuery<ProposalRow>($@"
+                SELECT p.clo_id AS CloId, p.teacher_user_id AS TeacherUserId, u.full_name AS FullName
+                FROM dbo.TEACHER_EXAM_CLO AS p
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = p.teacher_user_id
+                WHERE p.course_exam_id = {exam.CourseExamId}")
             .ToListAsync();
-        HashSet<int> confirmed = (await _db.ExamClos.AsNoTracking()
-            .Where(e => e.CourseExamId == exam.CourseExamId)
-            .Select(e => e.CloId)
-            .ToListAsync()).ToHashSet();
+        List<int> confirmedIds = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT clo_id AS Value
+                FROM dbo.EXAM_CLO
+                WHERE course_exam_id = {exam.CourseExamId}")
+            .ToListAsync();
+        HashSet<int> confirmed = new HashSet<int>(confirmedIds);
+
 
         List<ExamCloResponse> list = new List<ExamCloResponse>();
-        foreach (var clo in clos)
+        foreach (CloRow clo in clos)
         {
             ExamCloResponse item = new ExamCloResponse();
             item.CloId = clo.CloId;
@@ -413,33 +478,99 @@ public class PlanningService
     private async Task<List<CourseExamSummaryResponse>> BuildSummariesAsync(List<VwCourseExam> exams)
     {
         List<int> examIds = exams.Select(e => e.CourseExamId).ToList();
-        int? currentCycleId = await _db.SystemSettings.AsNoTracking().Select(s => s.ActiveExamCycleId).FirstOrDefaultAsync();
-        Dictionary<int, string> departmentCodes = await _db.Departments.AsNoTracking().ToDictionaryAsync(d => d.DepartmentId, d => d.DepartmentCode);
+        // ORIGINAL LINQ (kept for reference)
+        // int? currentCycleId = await _db.SystemSettings.AsNoTracking().Select(s => s.ActiveExamCycleId).FirstOrDefaultAsync();
+        // Dictionary<int, string> departmentCodes = await _db.Departments.AsNoTracking().ToDictionaryAsync(d => d.DepartmentId, d => d.DepartmentCode);
+        //
+        // var papers = await _db.Papers.AsNoTracking()
+        //     .Where(p => examIds.Contains(p.CourseExamId) && p.DeletedAt == null)
+        //     .Select(p => new { p.PaperId, p.CourseExamId, p.WorkflowStatus })
+        //     .ToListAsync();
+        // List<int> paperIds = papers.Select(p => p.PaperId).ToList();
+        // var setters = await _db.PaperAssignments.AsNoTracking()
+        //     .Where(a => paperIds.Contains(a.PaperId) && a.EndedAt == null)
+        //     .Select(a => new { a.PaperId, a.SetterUserId, a.SetterUser.FullName, a.AssignedAt, a.DueAt })
+        //     .ToListAsync();
+        // var teacherCounts = await _db.VwRequiredCoverages.AsNoTracking()
+        //     .Where(r => examIds.Contains(r.CourseExamId))
+        //     .GroupBy(r => r.CourseExamId)
+        //     .Select(g => new { CourseExamId = g.Key, Count = g.Select(r => r.TeacherUserId).Distinct().Count() })
+        //     .ToListAsync();
+        // var confirmedCounts = await _db.ExamClos.AsNoTracking()
+        //     .Where(e => examIds.Contains(e.CourseExamId))
+        //     .GroupBy(e => e.CourseExamId)
+        //     .Select(g => new { CourseExamId = g.Key, Count = g.Count() })
+        //     .ToListAsync();
+        // var proposalCounts = await _db.TeacherExamClos.AsNoTracking()
+        //     .Where(p => examIds.Contains(p.CourseExamId))
+        //     .GroupBy(p => p.CourseExamId)
+        //     .Select(g => new { CourseExamId = g.Key, Count = g.Select(p => p.TeacherUserId).Distinct().Count() })
+        //     .ToListAsync();
+        // * The id lists are passed as one JSON parameter and read back with OPENJSON
+        string examIdsJson = JsonSerializer.Serialize(examIds);
 
-        var papers = await _db.Papers.AsNoTracking()
-            .Where(p => examIds.Contains(p.CourseExamId) && p.DeletedAt == null)
-            .Select(p => new { p.PaperId, p.CourseExamId, p.WorkflowStatus })
+        List<int?> cycleRows = await _db.Database
+            .SqlQuery<int?>($@"SELECT TOP (1) active_exam_cycle_id AS Value FROM dbo.SYSTEM_SETTINGS")
             .ToListAsync();
+        int? currentCycleId = cycleRows.Count > 0 ? cycleRows[0] : null;
+
+        List<DepartmentRow> departmentRows = await _db.Database
+            .SqlQuery<DepartmentRow>($@"
+                SELECT department_id AS DepartmentId, department_code AS DepartmentCode
+                FROM dbo.DEPARTMENT")
+            .ToListAsync();
+        Dictionary<int, string> departmentCodes = new Dictionary<int, string>();
+        foreach (DepartmentRow department in departmentRows)
+        {
+            departmentCodes.Add(department.DepartmentId, department.DepartmentCode);
+        }
+
+        List<PaperRow> papers = await _db.Database
+            .SqlQuery<PaperRow>($@"
+                SELECT paper_id AS PaperId, course_exam_id AS CourseExamId, workflow_status AS WorkflowStatus
+                FROM dbo.PAPER
+                WHERE course_exam_id IN (SELECT CAST(value AS int) FROM OPENJSON({examIdsJson}))
+                    AND deleted_at IS NULL")
+            .ToListAsync();
+
         List<int> paperIds = papers.Select(p => p.PaperId).ToList();
-        var setters = await _db.PaperAssignments.AsNoTracking()
-            .Where(a => paperIds.Contains(a.PaperId) && a.EndedAt == null)
-            .Select(a => new { a.PaperId, a.SetterUserId, a.SetterUser.FullName, a.AssignedAt, a.DueAt })
+        string paperIdsJson = JsonSerializer.Serialize(paperIds);
+        List<SetterRow> setters = await _db.Database
+            .SqlQuery<SetterRow>($@"
+                SELECT
+                    a.paper_id AS PaperId,
+                    a.setter_user_id AS SetterUserId,
+                    u.full_name AS FullName,
+                    a.assigned_at AS AssignedAt,
+                    a.due_at AS DueAt
+                FROM dbo.PAPER_ASSIGNMENT AS a
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = a.setter_user_id
+                WHERE a.paper_id IN (SELECT CAST(value AS int) FROM OPENJSON({paperIdsJson}))
+                    AND a.ended_at IS NULL")
             .ToListAsync();
-        var teacherCounts = await _db.VwRequiredCoverages.AsNoTracking()
-            .Where(r => examIds.Contains(r.CourseExamId))
-            .GroupBy(r => r.CourseExamId)
-            .Select(g => new { CourseExamId = g.Key, Count = g.Select(r => r.TeacherUserId).Distinct().Count() })
+
+        List<ExamCountRow> teacherCounts = await _db.Database
+            .SqlQuery<ExamCountRow>($@"
+                SELECT course_exam_id AS CourseExamId, COUNT(DISTINCT teacher_user_id) AS [Count]
+                FROM dbo.vw_RequiredCoverage
+                WHERE course_exam_id IN (SELECT CAST(value AS int) FROM OPENJSON({examIdsJson}))
+                GROUP BY course_exam_id")
             .ToListAsync();
-        var confirmedCounts = await _db.ExamClos.AsNoTracking()
-            .Where(e => examIds.Contains(e.CourseExamId))
-            .GroupBy(e => e.CourseExamId)
-            .Select(g => new { CourseExamId = g.Key, Count = g.Count() })
+        List<ExamCountRow> confirmedCounts = await _db.Database
+            .SqlQuery<ExamCountRow>($@"
+                SELECT course_exam_id AS CourseExamId, COUNT(*) AS [Count]
+                FROM dbo.EXAM_CLO
+                WHERE course_exam_id IN (SELECT CAST(value AS int) FROM OPENJSON({examIdsJson}))
+                GROUP BY course_exam_id")
             .ToListAsync();
-        var proposalCounts = await _db.TeacherExamClos.AsNoTracking()
-            .Where(p => examIds.Contains(p.CourseExamId))
-            .GroupBy(p => p.CourseExamId)
-            .Select(g => new { CourseExamId = g.Key, Count = g.Select(p => p.TeacherUserId).Distinct().Count() })
+        List<ExamCountRow> proposalCounts = await _db.Database
+            .SqlQuery<ExamCountRow>($@"
+                SELECT course_exam_id AS CourseExamId, COUNT(DISTINCT teacher_user_id) AS [Count]
+                FROM dbo.TEACHER_EXAM_CLO
+                WHERE course_exam_id IN (SELECT CAST(value AS int) FROM OPENJSON({examIdsJson}))
+                GROUP BY course_exam_id")
             .ToListAsync();
+
 
         List<CourseExamSummaryResponse> summaries = new List<CourseExamSummaryResponse>();
         foreach (VwCourseExam exam in exams)
@@ -461,12 +592,12 @@ public class PlanningService
             summary.ConfirmedCloCount = confirmedCounts.FirstOrDefault(c => c.CourseExamId == exam.CourseExamId)?.Count ?? 0;
             summary.ProposalCount = proposalCounts.FirstOrDefault(p => p.CourseExamId == exam.CourseExamId)?.Count ?? 0;
 
-            var paper = papers.FirstOrDefault(p => p.CourseExamId == exam.CourseExamId);
+            PaperRow? paper = papers.FirstOrDefault(p => p.CourseExamId == exam.CourseExamId);
             if (paper != null)
             {
                 summary.PaperId = paper.PaperId;
                 summary.PaperStatus = paper.WorkflowStatus;
-                var setter = setters.FirstOrDefault(s => s.PaperId == paper.PaperId);
+                SetterRow? setter = setters.FirstOrDefault(s => s.PaperId == paper.PaperId);
                 if (setter != null)
                 {
                     summary.Setter = new SetterResponse
@@ -489,15 +620,94 @@ public class PlanningService
     private async Task<int?> GetDefaultSessionIdAsync()
     {
         // ? The current exam's session, otherwise the latest session
-        int? current = await _db.SystemSettings.AsNoTracking()
-            .Where(s => s.ActiveExamCycleId != null)
-            .Select(s => (int?)s.ActiveExamCycle!.SessionId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? current = await _db.SystemSettings.AsNoTracking()
+        //     .Where(s => s.ActiveExamCycleId != null)
+        //     .Select(s => (int?)s.ActiveExamCycle!.SessionId)
+        //     .FirstOrDefaultAsync();
+        List<int> currentRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) c.session_id AS Value
+                FROM dbo.SYSTEM_SETTINGS AS s
+                INNER JOIN dbo.EXAM_CYCLE AS c ON c.exam_cycle_id = s.active_exam_cycle_id
+                WHERE s.active_exam_cycle_id IS NOT NULL")
+            .ToListAsync();
+        int? current = null;
+        if (currentRows.Count > 0)
+        {
+            current = currentRows[0];
+        }
+
         if (current != null)
         {
             return current;
         }
 
-        return await _db.AcademicSessions.AsNoTracking().OrderByDescending(s => s.StartsOn).Select(s => (int?)s.SessionId).FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.AcademicSessions.AsNoTracking().OrderByDescending(s => s.StartsOn).Select(s => (int?)s.SessionId).FirstOrDefaultAsync();
+        List<int> latestRows = await _db.Database
+            .SqlQuery<int>($@"SELECT TOP (1) session_id AS Value FROM dbo.ACADEMIC_SESSION ORDER BY starts_on DESC")
+            .ToListAsync();
+        if (latestRows.Count == 0)
+        {
+            return null;
+        }
+
+        return latestRows[0];
+    }
+
+    // * Small row types for the raw SQL above
+    private class CloRow
+    {
+        public int CloId { get; set; }
+
+        public string CloCode { get; set; } = null!;
+
+        public string CloStatement { get; set; } = null!;
+    }
+
+    private class ProposalRow
+    {
+        public int CloId { get; set; }
+
+        public int TeacherUserId { get; set; }
+
+        public string FullName { get; set; } = null!;
+    }
+
+    private class DepartmentRow
+    {
+        public int DepartmentId { get; set; }
+
+        public string DepartmentCode { get; set; } = null!;
+    }
+
+    private class PaperRow
+    {
+        public int PaperId { get; set; }
+
+        public int CourseExamId { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+    }
+
+    private class SetterRow
+    {
+        public int PaperId { get; set; }
+
+        public int SetterUserId { get; set; }
+
+        public string FullName { get; set; } = null!;
+
+        public DateTime AssignedAt { get; set; }
+
+        public DateTime? DueAt { get; set; }
+    }
+
+    private class ExamCountRow
+    {
+        public int CourseExamId { get; set; }
+
+        public int Count { get; set; }
     }
 }
