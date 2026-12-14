@@ -91,10 +91,26 @@ public class PrintService
     // * The stored PDF, after checking it still matches its recorded checksum
     public async Task<StoredPdf> GetExportFileAsync(ActorContext actor, int exportId)
     {
-        var export = await _db.PrintExports.AsNoTracking()
-            .Where(e => e.PrintExportId == exportId)
-            .Select(e => new { e.PrintExportId, PaperId = e.ApprovalReview.ReviewedVersion.PaperId, e.FileAsset.StorageKey, e.FileAsset.Checksum, e.ApprovalReview.ReviewedVersion.RevisionNumber })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var export = await _db.PrintExports.AsNoTracking()
+        //     .Where(e => e.PrintExportId == exportId)
+        //     .Select(e => new { e.PrintExportId, PaperId = e.ApprovalReview.ReviewedVersion.PaperId, e.FileAsset.StorageKey, e.FileAsset.Checksum, e.ApprovalReview.ReviewedVersion.RevisionNumber })
+        //     .FirstOrDefaultAsync();
+        List<ExportFileRow> exportRows = await _db.Database
+            .SqlQuery<ExportFileRow>($@"
+                SELECT TOP (1)
+                    e.print_export_id AS PrintExportId,
+                    v.paper_id AS PaperId,
+                    f.storage_key AS StorageKey,
+                    f.checksum AS Checksum,
+                    v.revision_number AS RevisionNumber
+                FROM dbo.PRINT_EXPORT AS e
+                INNER JOIN dbo.REVIEW AS r ON r.review_id = e.approval_review_id
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = r.reviewed_version_id
+                INNER JOIN dbo.FILE_ASSET AS f ON f.file_asset_id = e.file_asset_id
+                WHERE e.print_export_id = {exportId}")
+            .ToListAsync();
+        ExportFileRow? export = exportRows.Count > 0 ? exportRows[0] : null;
         if (export == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "PDF export not found.");
@@ -149,18 +165,38 @@ public class PrintService
         if (status.Approval != null)
         {
             int reviewId = status.Approval.ApprovalReviewId;
-            status.Receipt = await _db.PhysicalReceipts.AsNoTracking()
-                .Where(r => r.ApprovalReviewId == reviewId)
-                .Select(r => new ReceiptInfo
-                {
-                    ReceiptId = r.ReceiptId,
-                    SealStatus = r.SealStatus,
-                    ReceivedBy = r.ReceivedByUser.FullName,
-                    DeliveredBy = r.DeliveredByUser.FullName,
-                    ReceivedAtUtc = DateTime.SpecifyKind(r.ReceivedAt, DateTimeKind.Utc),
-                    Remarks = r.Remarks
-                })
-                .FirstOrDefaultAsync();
+            // ORIGINAL LINQ (kept for reference)
+            // status.Receipt = await _db.PhysicalReceipts.AsNoTracking()
+            //     .Where(r => r.ApprovalReviewId == reviewId)
+            //     .Select(r => new ReceiptInfo
+            //     {
+            //         ReceiptId = r.ReceiptId,
+            //         SealStatus = r.SealStatus,
+            //         ReceivedBy = r.ReceivedByUser.FullName,
+            //         DeliveredBy = r.DeliveredByUser.FullName,
+            //         ReceivedAtUtc = DateTime.SpecifyKind(r.ReceivedAt, DateTimeKind.Utc),
+            //         Remarks = r.Remarks
+            //     })
+            //     .FirstOrDefaultAsync();
+            List<ReceiptInfo> receipts = await _db.Database
+                .SqlQuery<ReceiptInfo>($@"
+                    SELECT TOP (1)
+                        r.receipt_id AS ReceiptId,
+                        r.seal_status AS SealStatus,
+                        received.full_name AS ReceivedBy,
+                        delivered.full_name AS DeliveredBy,
+                        r.received_at AS ReceivedAtUtc,
+                        r.remarks AS Remarks
+                    FROM dbo.PHYSICAL_RECEIPT AS r
+                    INNER JOIN dbo.APP_USER AS received ON received.user_id = r.received_by_user_id
+                    INNER JOIN dbo.APP_USER AS delivered ON delivered.user_id = r.delivered_by_user_id
+                    WHERE r.approval_review_id = {reviewId}")
+                .ToListAsync();
+            status.Receipt = receipts.Count > 0 ? receipts[0] : null;
+            if (status.Receipt != null)
+            {
+                status.Receipt.ReceivedAtUtc = DateTime.SpecifyKind(status.Receipt.ReceivedAtUtc, DateTimeKind.Utc);
+            }
         }
 
         status.ReceivedByDataCell = status.Receipt != null;
@@ -171,42 +207,87 @@ public class PrintService
 
     public async Task<ApprovalInfo?> FindApprovalAsync(int paperId)
     {
-        return await _db.Reviews.AsNoTracking()
-            .Where(r => r.ReviewedVersion.PaperId == paperId && r.ReviewStage == "DIRECTOR" && r.Decision == "APPROVED"
-                && (r.ReviewedVersion.Paper.WorkflowStatus == "APPROVED" || r.ReviewedVersion.Paper.WorkflowStatus == "RECEIVED" || r.ReviewedVersion.Paper.WorkflowStatus == "ARCHIVED"))
-            .OrderByDescending(r => r.ReviewId)
-            .Select(r => new ApprovalInfo
-            {
-                ApprovalReviewId = r.ReviewId,
-                PaperVersionId = r.ReviewedVersionId,
-                RevisionNumber = r.ReviewedVersion.RevisionNumber,
-                ApprovedBy = r.ReviewerUser.FullName,
-                ApprovedByActingDirector = r.DelegationId != null,
-                ApprovedAtUtc = DateTime.SpecifyKind(r.ReviewedAt, DateTimeKind.Utc)
-            })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.Reviews.AsNoTracking()
+        //     .Where(r => r.ReviewedVersion.PaperId == paperId && r.ReviewStage == "DIRECTOR" && r.Decision == "APPROVED"
+        //         && (r.ReviewedVersion.Paper.WorkflowStatus == "APPROVED" || r.ReviewedVersion.Paper.WorkflowStatus == "RECEIVED" || r.ReviewedVersion.Paper.WorkflowStatus == "ARCHIVED"))
+        //     .OrderByDescending(r => r.ReviewId)
+        //     .Select(r => new ApprovalInfo
+        //     {
+        //         ApprovalReviewId = r.ReviewId,
+        //         PaperVersionId = r.ReviewedVersionId,
+        //         RevisionNumber = r.ReviewedVersion.RevisionNumber,
+        //         ApprovedBy = r.ReviewerUser.FullName,
+        //         ApprovedByActingDirector = r.DelegationId != null,
+        //         ApprovedAtUtc = DateTime.SpecifyKind(r.ReviewedAt, DateTimeKind.Utc)
+        //     })
+        //     .FirstOrDefaultAsync();
+        List<ApprovalInfo> approvals = await _db.Database
+            .SqlQuery<ApprovalInfo>($@"
+                SELECT TOP (1)
+                    r.review_id AS ApprovalReviewId,
+                    r.reviewed_version_id AS PaperVersionId,
+                    v.revision_number AS RevisionNumber,
+                    u.full_name AS ApprovedBy,
+                    CAST(CASE WHEN r.delegation_id IS NOT NULL THEN 1 ELSE 0 END AS bit) AS ApprovedByActingDirector,
+                    r.reviewed_at AS ApprovedAtUtc
+                FROM dbo.REVIEW AS r
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = r.reviewed_version_id
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = r.reviewer_user_id
+                WHERE v.paper_id = {paperId} AND r.review_stage = N'DIRECTOR' AND r.decision = N'APPROVED'
+                    AND p.workflow_status IN (N'APPROVED', N'RECEIVED', N'ARCHIVED')
+                ORDER BY r.review_id DESC")
+            .ToListAsync();
+        ApprovalInfo? approval = approvals.Count > 0 ? approvals[0] : null;
+        if (approval != null)
+        {
+            approval.ApprovedAtUtc = DateTime.SpecifyKind(approval.ApprovedAtUtc, DateTimeKind.Utc);
+        }
+
+        return approval;
     }
 
     private async Task<List<PrintExportResponse>> ListExportsInternalAsync(int paperId, PaperInfo paper)
     {
-        var rows = await _db.PrintExports.AsNoTracking()
-            .Where(e => e.ApprovalReview.ReviewedVersion.PaperId == paperId)
-            .OrderByDescending(e => e.PrintExportId)
-            .Select(e => new
-            {
-                e.PrintExportId,
-                e.ApprovalReviewId,
-                e.ApprovalReview.ReviewedVersionId,
-                e.ApprovalReview.ReviewedVersion.RevisionNumber,
-                e.FileAsset.StorageKey,
-                e.FileAsset.Checksum,
-                e.RequestedByUser.FullName,
-                e.GeneratedAt
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var rows = await _db.PrintExports.AsNoTracking()
+        //     .Where(e => e.ApprovalReview.ReviewedVersion.PaperId == paperId)
+        //     .OrderByDescending(e => e.PrintExportId)
+        //     .Select(e => new
+        //     {
+        //         e.PrintExportId,
+        //         e.ApprovalReviewId,
+        //         e.ApprovalReview.ReviewedVersionId,
+        //         e.ApprovalReview.ReviewedVersion.RevisionNumber,
+        //         e.FileAsset.StorageKey,
+        //         e.FileAsset.Checksum,
+        //         e.RequestedByUser.FullName,
+        //         e.GeneratedAt
+        //     })
+        //     .ToListAsync();
+        List<ExportRow> rows = await _db.Database
+            .SqlQuery<ExportRow>($@"
+                SELECT
+                    e.print_export_id AS PrintExportId,
+                    e.approval_review_id AS ApprovalReviewId,
+                    r.reviewed_version_id AS ReviewedVersionId,
+                    v.revision_number AS RevisionNumber,
+                    f.storage_key AS StorageKey,
+                    f.checksum AS Checksum,
+                    u.full_name AS FullName,
+                    e.generated_at AS GeneratedAt
+                FROM dbo.PRINT_EXPORT AS e
+                INNER JOIN dbo.REVIEW AS r ON r.review_id = e.approval_review_id
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = r.reviewed_version_id
+                INNER JOIN dbo.FILE_ASSET AS f ON f.file_asset_id = e.file_asset_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = e.requested_by_user_id
+                WHERE v.paper_id = {paperId}
+                ORDER BY e.print_export_id DESC")
             .ToListAsync();
 
         List<PrintExportResponse> exports = new List<PrintExportResponse>();
-        foreach (var row in rows)
+        foreach (ExportRow row in rows)
         {
             string fullPath = _fileStorage.GetFullPath(PdfPath(row.StorageKey));
             exports.Add(new PrintExportResponse
@@ -343,19 +424,41 @@ public class PrintService
 
     private async Task<PaperInfo> LoadPaperAsync(int paperId)
     {
-        PaperInfo? paper = await _db.Papers.AsNoTracking()
-            .Where(p => p.PaperId == paperId && p.DeletedAt == null)
-            .Select(p => new PaperInfo
-            {
-                PaperId = p.PaperId,
-                WorkflowStatus = p.WorkflowStatus,
-                LeadDepartmentId = p.CourseExam.Offering.LeadDepartmentId,
-                CourseCode = p.CourseExam.Offering.Course.CourseCode,
-                SessionName = p.CourseExam.Offering.Session.SessionName,
-                ExamType = p.CourseExam.ExamCycle.ExamType,
-                SetterUserId = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => (int?)a.SetterUserId).FirstOrDefault()
-            })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // PaperInfo? paper = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.PaperId == paperId && p.DeletedAt == null)
+        //     .Select(p => new PaperInfo
+        //     {
+        //         PaperId = p.PaperId,
+        //         WorkflowStatus = p.WorkflowStatus,
+        //         LeadDepartmentId = p.CourseExam.Offering.LeadDepartmentId,
+        //         CourseCode = p.CourseExam.Offering.Course.CourseCode,
+        //         SessionName = p.CourseExam.Offering.Session.SessionName,
+        //         ExamType = p.CourseExam.ExamCycle.ExamType,
+        //         SetterUserId = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => (int?)a.SetterUserId).FirstOrDefault()
+        //     })
+        //     .FirstOrDefaultAsync();
+        List<PaperInfo> paperRows = await _db.Database
+            .SqlQuery<PaperInfo>($@"
+                SELECT TOP (1)
+                    p.paper_id AS PaperId,
+                    p.workflow_status AS WorkflowStatus,
+                    o.lead_department_id AS LeadDepartmentId,
+                    c.course_code AS CourseCode,
+                    s.session_name AS SessionName,
+                    cycle.exam_type AS ExamType,
+                    (SELECT TOP (1) a.setter_user_id
+                        FROM dbo.PAPER_ASSIGNMENT AS a
+                        WHERE a.paper_id = p.paper_id AND a.ended_at IS NULL) AS SetterUserId
+                FROM dbo.PAPER AS p
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                INNER JOIN dbo.COURSE AS c ON c.course_id = o.course_id
+                INNER JOIN dbo.ACADEMIC_SESSION AS s ON s.session_id = o.session_id
+                INNER JOIN dbo.EXAM_CYCLE AS cycle ON cycle.exam_cycle_id = ce.exam_cycle_id
+                WHERE p.paper_id = {paperId} AND p.deleted_at IS NULL")
+            .ToListAsync();
+        PaperInfo? paper = paperRows.Count > 0 ? paperRows[0] : null;
         if (paper == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper not found.");
@@ -373,6 +476,39 @@ public class PrintService
     {
         string name = $"{paper.CourseCode}_{paper.SessionName}_{paper.ExamType}_rev{revision}.pdf";
         return Regex.Replace(name, @"[^A-Za-z0-9_.-]", "-");
+    }
+
+    // * Rows returned by the raw SQL of the read methods
+    private class ExportFileRow
+    {
+        public int PrintExportId { get; set; }
+
+        public int PaperId { get; set; }
+
+        public string StorageKey { get; set; } = null!;
+
+        public string Checksum { get; set; } = null!;
+
+        public int RevisionNumber { get; set; }
+    }
+
+    private class ExportRow
+    {
+        public int PrintExportId { get; set; }
+
+        public int ApprovalReviewId { get; set; }
+
+        public int ReviewedVersionId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public string StorageKey { get; set; } = null!;
+
+        public string Checksum { get; set; } = null!;
+
+        public string FullName { get; set; } = null!;
+
+        public DateTime GeneratedAt { get; set; }
     }
 
     public class PaperInfo
