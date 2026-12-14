@@ -124,10 +124,18 @@ public class ProfileService
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Upload a PNG, JPEG or WebP image.");
         }
 
-        var user = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId && u.IsActive)
-            .Select(u => new { u.FullName, u.PhoneNumber })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var user = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId && u.IsActive)
+        //     .Select(u => new { u.FullName, u.PhoneNumber })
+        //     .FirstOrDefaultAsync();
+        List<NameRow> userRows = await _db.Database
+            .SqlQuery<NameRow>($@"
+                SELECT TOP (1) full_name AS FullName, phone_number AS PhoneNumber
+                FROM dbo.APP_USER
+                WHERE user_id = {userId} AND is_active = 1")
+            .ToListAsync();
+        NameRow? user = userRows.Count > 0 ? userRows[0] : null;
         if (user == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Active account not found.");
@@ -160,10 +168,18 @@ public class ProfileService
     // * Remove the photo from the profile (the file record is kept as history)
     public async Task<ProfileResponse> RemovePhotoAsync(int userId)
     {
-        var user = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId && u.IsActive)
-            .Select(u => new { u.FullName, u.PhoneNumber })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var user = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId && u.IsActive)
+        //     .Select(u => new { u.FullName, u.PhoneNumber })
+        //     .FirstOrDefaultAsync();
+        List<NameRow> userRows = await _db.Database
+            .SqlQuery<NameRow>($@"
+                SELECT TOP (1) full_name AS FullName, phone_number AS PhoneNumber
+                FROM dbo.APP_USER
+                WHERE user_id = {userId} AND is_active = 1")
+            .ToListAsync();
+        NameRow? user = userRows.Count > 0 ? userRows[0] : null;
         if (user == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Active account not found.");
@@ -257,6 +273,14 @@ public class ProfileService
         public string? DepartmentCode { get; set; }
 
         public int? ProfilePhotoFileAssetId { get; set; }
+    }
+
+    // * The values usp_UpdateProfile needs back when only the photo changes
+    private class NameRow
+    {
+        public string FullName { get; set; } = null!;
+
+        public string? PhoneNumber { get; set; }
     }
 
     // * Where one profile photo is stored
