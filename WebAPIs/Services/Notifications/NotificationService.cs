@@ -33,22 +33,58 @@ public class NotificationService
     public async Task<NotificationListResponse> ListAsync(ActorContext actor, bool unreadOnly)
     {
         NotificationListResponse response = new NotificationListResponse();
-        response.UnreadCount = await _db.Notifications.AsNoTracking().CountAsync(n => n.RecipientUserId == actor.UserId && n.ReadAt == null);
-        response.Items = await _db.Notifications.AsNoTracking()
-            .Where(n => n.RecipientUserId == actor.UserId && (!unreadOnly || n.ReadAt == null))
-            .OrderByDescending(n => n.NotificationId)
-            .Take(100)
-            .Select(n => new NotificationResponse
-            {
-                NotificationId = n.NotificationId,
-                EventType = n.EventType,
-                Message = n.MessageText,
-                PaperId = n.PaperId,
-                CreatedAtUtc = DateTime.SpecifyKind(n.CreatedAt, DateTimeKind.Utc),
-                ReadAtUtc = n.ReadAt == null ? null : DateTime.SpecifyKind(n.ReadAt.Value, DateTimeKind.Utc),
-                Popup = n.EventType == NotificationEvents.NewComment
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // response.UnreadCount = await _db.Notifications.AsNoTracking().CountAsync(n => n.RecipientUserId == actor.UserId && n.ReadAt == null);
+        // response.Items = await _db.Notifications.AsNoTracking()
+        //     .Where(n => n.RecipientUserId == actor.UserId && (!unreadOnly || n.ReadAt == null))
+        //     .OrderByDescending(n => n.NotificationId)
+        //     .Take(100)
+        //     .Select(n => new NotificationResponse
+        //     {
+        //         NotificationId = n.NotificationId,
+        //         EventType = n.EventType,
+        //         Message = n.MessageText,
+        //         PaperId = n.PaperId,
+        //         CreatedAtUtc = DateTime.SpecifyKind(n.CreatedAt, DateTimeKind.Utc),
+        //         ReadAtUtc = n.ReadAt == null ? null : DateTime.SpecifyKind(n.ReadAt.Value, DateTimeKind.Utc),
+        //         Popup = n.EventType == NotificationEvents.NewComment
+        //     })
+        //     .ToListAsync();
+        List<int> unreadCounts = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT COUNT(*) AS Value
+                FROM dbo.NOTIFICATION
+                WHERE recipient_user_id = {actor.UserId} AND read_at IS NULL")
             .ToListAsync();
+        response.UnreadCount = unreadCounts[0];
+
+        // ? Popup is decided in SQL, so event_type is compared with the database's case-insensitive collation
+        response.Items = await _db.Database
+            .SqlQuery<NotificationResponse>($@"
+                SELECT TOP (100)
+                    notification_id AS NotificationId,
+                    event_type AS EventType,
+                    message_text AS Message,
+                    paper_id AS PaperId,
+                    created_at AS CreatedAtUtc,
+                    read_at AS ReadAtUtc,
+                    CAST(CASE WHEN event_type = {NotificationEvents.NewComment} THEN 1 ELSE 0 END AS bit) AS Popup
+                FROM dbo.NOTIFICATION
+                WHERE recipient_user_id = {actor.UserId}
+                    AND ({unreadOnly} = 0 OR read_at IS NULL)
+                ORDER BY notification_id DESC")
+            .ToListAsync();
+
+        // * The database stores UTC; mark the times as UTC so the JSON ends with Z
+        foreach (NotificationResponse item in response.Items)
+        {
+            item.CreatedAtUtc = DateTime.SpecifyKind(item.CreatedAtUtc, DateTimeKind.Utc);
+            if (item.ReadAtUtc != null)
+            {
+                item.ReadAtUtc = DateTime.SpecifyKind(item.ReadAtUtc.Value, DateTimeKind.Utc);
+            }
+        }
+
         return response;
     }
 
