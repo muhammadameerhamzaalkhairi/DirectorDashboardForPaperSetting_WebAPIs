@@ -41,20 +41,37 @@ public class ProfileService
     public async Task<ProfileResponse> GetAsync(int userId)
     {
         // ! Same columns as dbo.usp_GetProfile: never the password hash
-        var user = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId && u.IsActive)
-            .Select(u => new
-            {
-                u.UserId,
-                u.StaffNumber,
-                u.FullName,
-                u.Email,
-                u.PhoneNumber,
-                u.Designation,
-                DepartmentCode = u.HomeDepartment == null ? null : u.HomeDepartment.DepartmentCode,
-                u.ProfilePhotoFileAssetId
-            })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var user = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId && u.IsActive)
+        //     .Select(u => new
+        //     {
+        //         u.UserId,
+        //         u.StaffNumber,
+        //         u.FullName,
+        //         u.Email,
+        //         u.PhoneNumber,
+        //         u.Designation,
+        //         DepartmentCode = u.HomeDepartment == null ? null : u.HomeDepartment.DepartmentCode,
+        //         u.ProfilePhotoFileAssetId
+        //     })
+        //     .FirstOrDefaultAsync();
+        List<ProfileRow> userRows = await _db.Database
+            .SqlQuery<ProfileRow>($@"
+                SELECT TOP (1)
+                    u.user_id AS UserId,
+                    u.staff_number AS StaffNumber,
+                    u.full_name AS FullName,
+                    u.email AS Email,
+                    u.phone_number AS PhoneNumber,
+                    u.designation AS Designation,
+                    d.department_code AS DepartmentCode,
+                    u.profile_photo_file_asset_id AS ProfilePhotoFileAssetId
+                FROM dbo.APP_USER AS u
+                LEFT JOIN dbo.DEPARTMENT AS d ON d.department_id = u.home_department_id
+                WHERE u.user_id = {userId} AND u.is_active = 1")
+            .ToListAsync();
+        ProfileRow? user = userRows.Count > 0 ? userRows[0] : null;
         if (user == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Active account not found.");
@@ -160,10 +177,19 @@ public class ProfileService
     // * Find a staff member's current photo for streaming
     public async Task<ProfilePhotoFile> GetPhotoAsync(int userId)
     {
-        var photo = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId && u.ProfilePhotoFileAssetId != null)
-            .Select(u => new { u.ProfilePhotoFileAsset!.StorageKey, u.ProfilePhotoFileAsset.MimeType })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var photo = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId && u.ProfilePhotoFileAssetId != null)
+        //     .Select(u => new { u.ProfilePhotoFileAsset!.StorageKey, u.ProfilePhotoFileAsset.MimeType })
+        //     .FirstOrDefaultAsync();
+        List<PhotoRow> photoRows = await _db.Database
+            .SqlQuery<PhotoRow>($@"
+                SELECT TOP (1) f.storage_key AS StorageKey, f.mime_type AS MimeType
+                FROM dbo.APP_USER AS u
+                INNER JOIN dbo.FILE_ASSET AS f ON f.file_asset_id = u.profile_photo_file_asset_id
+                WHERE u.user_id = {userId}")
+            .ToListAsync();
+        PhotoRow? photo = photoRows.Count > 0 ? photoRows[0] : null;
         if (photo == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "This staff member has no profile photo.");
@@ -181,10 +207,25 @@ public class ProfileService
 
     private async Task<int?> GetCurrentPhotoIdAsync(int userId)
     {
-        return await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId)
-            .Select(u => u.ProfilePhotoFileAssetId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId)
+        //     .Select(u => u.ProfilePhotoFileAssetId)
+        //     .FirstOrDefaultAsync();
+        List<int?> photoIds = await _db.Database
+            .SqlQuery<int?>($@"
+                SELECT TOP (1) profile_photo_file_asset_id AS Value
+                FROM dbo.APP_USER
+                WHERE user_id = {userId}")
+            .ToListAsync();
+
+        // * No row, or no photo, both mean "no current photo"
+        if (photoIds.Count == 0)
+        {
+            return null;
+        }
+
+        return photoIds[0];
     }
 
     // ? dbo.usp_UpdateProfile sets name, phone and photo together, so every call passes all three
@@ -196,5 +237,33 @@ public class ProfileService
             new SqlParameter("@FullName", SqlDbType.NVarChar, 200) { Value = fullName },
             new SqlParameter("@Phone", SqlDbType.NVarChar, 30) { Value = phoneText.Length == 0 ? DBNull.Value : phoneText },
             new SqlParameter("@PhotoFileId", SqlDbType.Int) { Value = (object?)photoFileId ?? DBNull.Value });
+    }
+
+    // * One row of the signed-in user's own profile
+    private class ProfileRow
+    {
+        public int UserId { get; set; }
+
+        public string StaffNumber { get; set; } = null!;
+
+        public string FullName { get; set; } = null!;
+
+        public string Email { get; set; } = null!;
+
+        public string? PhoneNumber { get; set; }
+
+        public string? Designation { get; set; }
+
+        public string? DepartmentCode { get; set; }
+
+        public int? ProfilePhotoFileAssetId { get; set; }
+    }
+
+    // * Where one profile photo is stored
+    private class PhotoRow
+    {
+        public string StorageKey { get; set; } = null!;
+
+        public string MimeType { get; set; } = null!;
     }
 }
