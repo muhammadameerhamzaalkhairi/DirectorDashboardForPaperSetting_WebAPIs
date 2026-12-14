@@ -63,6 +63,30 @@ public class PaperWorkspaceService
         public bool IsEditable => FrozenAt == null && RevisionNumber == LatestRevision;
     }
 
+    // * A paper version joined to its paper, for the access checks
+    private class ContextVersionRow
+    {
+        public int PaperVersionId { get; set; }
+
+        public int PaperId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public DateTime? FrozenAt { get; set; }
+
+        public byte[] RowVersion { get; set; } = null!;
+
+        public string? Instructions { get; set; }
+
+        public decimal RequiredMarksSnapshot { get; set; }
+
+        public int DurationMinutesSnapshot { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+
+        public int CourseExamId { get; set; }
+    }
+
     // ---------- Reading ----------
 
     public async Task<PaperWorkspaceResponse> GetWorkspaceAsync(ActorContext actor, int versionId)
@@ -399,10 +423,19 @@ public class PaperWorkspaceService
 
     private async Task<List<AssignableTeacherResponse>> GetAssignableTeachersAsync(ActorContext actor, int paperId)
     {
-        return await _db.PaperParticipants.AsNoTracking()
-            .Where(p => p.PaperId == paperId && p.LeftAt == null && p.TeacherUserId != actor.UserId)
-            .OrderBy(p => p.TeacherUser.FullName)
-            .Select(p => new AssignableTeacherResponse { UserId = p.TeacherUserId, FullName = p.TeacherUser.FullName })
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.PaperParticipants.AsNoTracking()
+        //     .Where(p => p.PaperId == paperId && p.LeftAt == null && p.TeacherUserId != actor.UserId)
+        //     .OrderBy(p => p.TeacherUser.FullName)
+        //     .Select(p => new AssignableTeacherResponse { UserId = p.TeacherUserId, FullName = p.TeacherUser.FullName })
+        //     .ToListAsync();
+        return await _db.Database
+            .SqlQuery<AssignableTeacherResponse>($@"
+                SELECT p.teacher_user_id AS UserId, u.full_name AS FullName
+                FROM dbo.PAPER_PARTICIPANT AS p
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = p.teacher_user_id
+                WHERE p.paper_id = {paperId} AND p.left_at IS NULL AND p.teacher_user_id <> {actor.UserId}
+                ORDER BY u.full_name")
             .ToListAsync();
     }
 
@@ -730,22 +763,41 @@ public class PaperWorkspaceService
 
     private async Task<VersionContext> LoadContextAsync(ActorContext actor, int versionId)
     {
-        var version = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperVersionId == versionId && v.Paper.DeletedAt == null)
-            .Select(v => new
-            {
-                v.PaperVersionId,
-                v.PaperId,
-                v.RevisionNumber,
-                v.FrozenAt,
-                v.RowVersion,
-                v.Instructions,
-                v.RequiredMarksSnapshot,
-                v.DurationMinutesSnapshot,
-                v.Paper.WorkflowStatus,
-                v.Paper.CourseExamId
-            })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var version = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperVersionId == versionId && v.Paper.DeletedAt == null)
+        //     .Select(v => new
+        //     {
+        //         v.PaperVersionId,
+        //         v.PaperId,
+        //         v.RevisionNumber,
+        //         v.FrozenAt,
+        //         v.RowVersion,
+        //         v.Instructions,
+        //         v.RequiredMarksSnapshot,
+        //         v.DurationMinutesSnapshot,
+        //         v.Paper.WorkflowStatus,
+        //         v.Paper.CourseExamId
+        //     })
+        //     .FirstOrDefaultAsync();
+        List<ContextVersionRow> versionRows = await _db.Database
+            .SqlQuery<ContextVersionRow>($@"
+                SELECT TOP (1)
+                    v.paper_version_id AS PaperVersionId,
+                    v.paper_id AS PaperId,
+                    v.revision_number AS RevisionNumber,
+                    v.frozen_at AS FrozenAt,
+                    v.row_version AS [RowVersion],
+                    v.instructions AS Instructions,
+                    v.required_marks_snapshot AS RequiredMarksSnapshot,
+                    v.duration_minutes_snapshot AS DurationMinutesSnapshot,
+                    p.workflow_status AS WorkflowStatus,
+                    p.course_exam_id AS CourseExamId
+                FROM dbo.PAPER_VERSION AS v
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                WHERE v.paper_version_id = {versionId} AND p.deleted_at IS NULL")
+            .ToListAsync();
+        ContextVersionRow? version = versionRows.Count > 0 ? versionRows[0] : null;
         if (version == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper version not found.");
@@ -761,14 +813,54 @@ public class PaperWorkspaceService
         context.RequiredMarks = version.RequiredMarksSnapshot;
         context.DurationMinutes = version.DurationMinutesSnapshot;
         context.PaperStatus = version.WorkflowStatus;
-        context.Exam = await _db.VwCourseExams.AsNoTracking().FirstAsync(e => e.CourseExamId == version.CourseExamId);
-        context.LatestRevision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperId == version.PaperId).MaxAsync(v => v.RevisionNumber);
+        // ORIGINAL LINQ (kept for reference)
+        // context.Exam = await _db.VwCourseExams.AsNoTracking().FirstAsync(e => e.CourseExamId == version.CourseExamId);
+        List<VwCourseExam> examRows = await _db.VwCourseExams
+            .FromSqlInterpolated($@"
+                SELECT TOP (1)
+                    course_exam_id, offering_id, course_id, course_code, course_title,
+                    session_id, session_name, exam_cycle_id, exam_type, lead_department_id,
+                    outline_id, required_marks, duration_minutes, scope_locked_at
+                FROM dbo.vw_CourseExam
+                WHERE course_exam_id = {version.CourseExamId}")
+            .AsNoTracking()
+            .ToListAsync();
+        context.Exam = examRows[0];
+        // ORIGINAL LINQ (kept for reference)
+        // context.LatestRevision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperId == version.PaperId).MaxAsync(v => v.RevisionNumber);
+        List<int> latestRevisions = await _db.Database
+            .SqlQuery<int>($@"SELECT MAX(revision_number) AS Value FROM dbo.PAPER_VERSION WHERE paper_id = {version.PaperId}")
+            .ToListAsync();
+        context.LatestRevision = latestRevisions[0];
 
         // ? Setter and contributor status only apply while acting as a teacher
         if (actor.IsRole(RoleCodes.Teacher))
         {
-            context.IsSetter = await _db.PaperAssignments.AsNoTracking().AnyAsync(a => a.PaperId == version.PaperId && a.EndedAt == null && a.SetterUserId == actor.UserId);
-            context.IsContributor = context.IsSetter || await _db.PaperParticipants.AsNoTracking().AnyAsync(p => p.PaperId == version.PaperId && p.TeacherUserId == actor.UserId && p.LeftAt == null);
+            // ORIGINAL LINQ (kept for reference)
+            // context.IsSetter = await _db.PaperAssignments.AsNoTracking().AnyAsync(a => a.PaperId == version.PaperId && a.EndedAt == null && a.SetterUserId == actor.UserId);
+            // context.IsContributor = context.IsSetter || await _db.PaperParticipants.AsNoTracking().AnyAsync(p => p.PaperId == version.PaperId && p.TeacherUserId == actor.UserId && p.LeftAt == null);
+            List<bool> setterRows = await _db.Database
+                .SqlQuery<bool>($@"
+                    SELECT CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.PAPER_ASSIGNMENT
+                        WHERE paper_id = {version.PaperId} AND ended_at IS NULL AND setter_user_id = {actor.UserId}
+                    ) THEN 1 ELSE 0 END AS bit) AS Value")
+                .ToListAsync();
+            context.IsSetter = setterRows[0];
+
+            // * The setter is a contributor; anyone else must be a current participant of the paper
+            context.IsContributor = context.IsSetter;
+            if (!context.IsContributor)
+            {
+                List<bool> participantRows = await _db.Database
+                    .SqlQuery<bool>($@"
+                        SELECT CAST(CASE WHEN EXISTS (
+                            SELECT 1 FROM dbo.PAPER_PARTICIPANT
+                            WHERE paper_id = {version.PaperId} AND teacher_user_id = {actor.UserId} AND left_at IS NULL
+                        ) THEN 1 ELSE 0 END AS bit) AS Value")
+                    .ToListAsync();
+                context.IsContributor = participantRows[0];
+            }
         }
 
         return context;
@@ -793,8 +885,17 @@ public class PaperWorkspaceService
 
         // ? An active Acting Director may review drafts like the Director
         DateTime now = DateTime.UtcNow;
-        bool actingDirector = await _db.DirectorDelegations.AsNoTracking()
-            .AnyAsync(d => d.DelegateUserId == actor.UserId && d.RevokedAt == null && d.StartsAt <= now && d.EndsAt > now);
+        // ORIGINAL LINQ (kept for reference)
+        // bool actingDirector = await _db.DirectorDelegations.AsNoTracking()
+        //     .AnyAsync(d => d.DelegateUserId == actor.UserId && d.RevokedAt == null && d.StartsAt <= now && d.EndsAt > now);
+        List<bool> delegationRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.DIRECTOR_DELEGATION
+                    WHERE delegate_user_id = {actor.UserId} AND revoked_at IS NULL AND starts_at <= {now} AND ends_at > {now}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool actingDirector = delegationRows[0];
         if (actingDirector)
         {
             return;
