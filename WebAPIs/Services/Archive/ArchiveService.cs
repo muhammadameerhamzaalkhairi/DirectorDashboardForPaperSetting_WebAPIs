@@ -46,42 +46,122 @@ public class ArchiveService
         ArchiveSourceResponse source = await RequireSourceAsync(actor.UserId, versionId, sourceVersionId);
 
         // * Current scope: locked common topics and confirmed CLOs
-        var commonTopics = await _db.ExamCommonTopics.AsNoTracking()
-            .Where(t => t.CourseExamId == exam.CourseExamId)
-            .Select(t => new { t.TopicId, t.Topic.TopicTitle })
+        // ORIGINAL LINQ (kept for reference)
+        // var commonTopics = await _db.ExamCommonTopics.AsNoTracking()
+        //     .Where(t => t.CourseExamId == exam.CourseExamId)
+        //     .Select(t => new { t.TopicId, t.Topic.TopicTitle })
+        //     .ToListAsync();
+        List<TopicRow> commonTopics = await _db.Database
+            .SqlQuery<TopicRow>($@"
+                SELECT e.topic_id AS TopicId, t.topic_title AS TopicTitle
+                FROM dbo.EXAM_COMMON_TOPIC AS e
+                INNER JOIN dbo.TOPIC AS t ON t.topic_id = e.topic_id
+                WHERE e.course_exam_id = {exam.CourseExamId}")
             .ToListAsync();
-        var examClos = await _db.ExamClos.AsNoTracking()
-            .Where(e => e.CourseExamId == exam.CourseExamId)
-            .Select(e => new { e.ExamCloId, e.CloId, e.Clo.CloCode })
+        // ORIGINAL LINQ (kept for reference)
+        // var examClos = await _db.ExamClos.AsNoTracking()
+        //     .Where(e => e.CourseExamId == exam.CourseExamId)
+        //     .Select(e => new { e.ExamCloId, e.CloId, e.Clo.CloCode })
+        //     .ToListAsync();
+        List<CloRow> examClos = await _db.Database
+            .SqlQuery<CloRow>($@"
+                SELECT e.exam_clo_id AS ExamCloId, e.clo_id AS CloId, c.clo_code AS CloCode
+                FROM dbo.EXAM_CLO AS e
+                INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                WHERE e.course_exam_id = {exam.CourseExamId}")
             .ToListAsync();
 
-        var items = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == sourceVersionId && i.Placement == Placements.Main)
-            .OrderBy(i => i.SortOrder)
-            .Select(i => new { i.PaperItemId, i.SortOrder, i.QuestionVersionId, i.QuestionVersion.PromptText, i.QuestionVersion.Difficulty })
+        // ORIGINAL LINQ (kept for reference)
+        // var items = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == sourceVersionId && i.Placement == Placements.Main)
+        //     .OrderBy(i => i.SortOrder)
+        //     .Select(i => new { i.PaperItemId, i.SortOrder, i.QuestionVersionId, i.QuestionVersion.PromptText, i.QuestionVersion.Difficulty })
+        //     .ToListAsync();
+        List<ItemRow> items = await _db.Database
+            .SqlQuery<ItemRow>($@"
+                SELECT
+                    i.paper_item_id AS PaperItemId,
+                    i.sort_order AS SortOrder,
+                    i.question_version_id AS QuestionVersionId,
+                    v.prompt_text AS PromptText,
+                    v.difficulty AS Difficulty
+                FROM dbo.PAPER_ITEM AS i
+                INNER JOIN dbo.QUESTION_VERSION AS v ON v.question_version_id = i.question_version_id
+                WHERE i.paper_version_id = {sourceVersionId} AND i.placement = N'MAIN'
+                ORDER BY i.sort_order")
             .ToListAsync();
         List<int> questionVersionIds = items.Select(i => i.QuestionVersionId).ToList();
-        var parts = await _db.QuestionParts.AsNoTracking()
-            .Where(p => questionVersionIds.Contains(p.QuestionVersionId))
-            .OrderBy(p => p.PartOrder)
-            .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.ParentPartId, p.PartKind, p.PartLabel, p.PartOrder, p.PartText, p.TopicId, TopicTitle = p.Topic == null ? null : p.Topic.TopicTitle, p.Marks, p.Difficulty })
+        // ORIGINAL LINQ (kept for reference)
+        // var parts = await _db.QuestionParts.AsNoTracking()
+        //     .Where(p => questionVersionIds.Contains(p.QuestionVersionId))
+        //     .OrderBy(p => p.PartOrder)
+        //     .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.ParentPartId, p.PartKind, p.PartLabel, p.PartOrder, p.PartText, p.TopicId, TopicTitle = p.Topic == null ? null : p.Topic.TopicTitle, p.Marks, p.Difficulty })
+        //     .ToListAsync();
+        string questionVersionIdsJson = JsonSerializer.Serialize(questionVersionIds);
+        List<PartRow> parts = await _db.Database
+            .SqlQuery<PartRow>($@"
+                SELECT
+                    p.question_part_id AS QuestionPartId,
+                    p.question_version_id AS QuestionVersionId,
+                    p.parent_part_id AS ParentPartId,
+                    p.part_kind AS PartKind,
+                    p.part_label AS PartLabel,
+                    p.part_order AS PartOrder,
+                    p.part_text AS PartText,
+                    p.topic_id AS TopicId,
+                    t.topic_title AS TopicTitle,
+                    p.marks AS Marks,
+                    p.difficulty AS Difficulty
+                FROM dbo.QUESTION_PART AS p
+                LEFT JOIN dbo.TOPIC AS t ON t.topic_id = p.topic_id
+                WHERE p.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))
+                ORDER BY p.part_order")
             .ToListAsync();
         Dictionary<int, int> partKeys = parts.ToDictionary(p => p.QuestionPartId, p => p.PartOrder);
-        var mappings = await _db.CloMappings.AsNoTracking()
-            .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
-            .Select(m => new { m.QuestionVersionId, m.QuestionPartId, m.ExamClo.CloId, m.ExamClo.Clo.CloCode })
+        // ORIGINAL LINQ (kept for reference)
+        // var mappings = await _db.CloMappings.AsNoTracking()
+        //     .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
+        //     .Select(m => new { m.QuestionVersionId, m.QuestionPartId, m.ExamClo.CloId, m.ExamClo.Clo.CloCode })
+        //     .ToListAsync();
+        List<MappingRow> mappings = await _db.Database
+            .SqlQuery<MappingRow>($@"
+                SELECT
+                    m.question_version_id AS QuestionVersionId,
+                    m.question_part_id AS QuestionPartId,
+                    e.clo_id AS CloId,
+                    c.clo_code AS CloCode
+                FROM dbo.CLO_MAPPING AS m
+                INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                WHERE m.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))")
             .ToListAsync();
-        var imageCounts = await _db.QuestionAttachments.AsNoTracking()
-            .Where(a => questionVersionIds.Contains(a.QuestionVersionId))
-            .GroupBy(a => a.QuestionVersionId)
-            .Select(g => new { QuestionVersionId = g.Key, Count = g.Count() })
+        // ORIGINAL LINQ (kept for reference)
+        // var imageCounts = await _db.QuestionAttachments.AsNoTracking()
+        //     .Where(a => questionVersionIds.Contains(a.QuestionVersionId))
+        //     .GroupBy(a => a.QuestionVersionId)
+        //     .Select(g => new { QuestionVersionId = g.Key, Count = g.Count() })
+        //     .ToListAsync();
+        List<ImageCountRow> imageCounts = await _db.Database
+            .SqlQuery<ImageCountRow>($@"
+                SELECT question_version_id AS QuestionVersionId, COUNT(*) AS [Count]
+                FROM dbo.QUESTION_ATTACHMENT
+                WHERE question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))
+                GROUP BY question_version_id")
             .ToListAsync();
 
         PastePreviewResponse response = new PastePreviewResponse();
         response.Source = source;
-        response.SourceInstructions = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == sourceVersionId).Select(v => v.Instructions).FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // response.SourceInstructions = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == sourceVersionId).Select(v => v.Instructions).FirstOrDefaultAsync();
+        List<InstructionsRow> instructionRows = await _db.Database
+            .SqlQuery<InstructionsRow>($@"
+                SELECT TOP (1) instructions AS Instructions
+                FROM dbo.PAPER_VERSION
+                WHERE paper_version_id = {sourceVersionId}")
+            .ToListAsync();
+        response.SourceInstructions = instructionRows.Count > 0 ? instructionRows[0].Instructions : null;
 
-        foreach (var item in items)
+        foreach (ItemRow item in items)
         {
             PastePreviewQuestion question = new PastePreviewQuestion();
             question.SourceItemId = item.PaperItemId;
@@ -90,7 +170,7 @@ public class ArchiveService
             question.Difficulty = item.Difficulty;
             question.ImageCount = imageCounts.FirstOrDefault(c => c.QuestionVersionId == item.QuestionVersionId)?.Count ?? 0;
 
-            foreach (var part in parts.Where(p => p.QuestionVersionId == item.QuestionVersionId))
+            foreach (PartRow part in parts.Where(p => p.QuestionVersionId == item.QuestionVersionId))
             {
                 PastePreviewPart preview = new PastePreviewPart
                 {
@@ -118,7 +198,7 @@ public class ArchiveService
                 question.Parts.Add(preview);
             }
 
-            foreach (var mapping in mappings.Where(m => m.QuestionVersionId == item.QuestionVersionId))
+            foreach (MappingRow mapping in mappings.Where(m => m.QuestionVersionId == item.QuestionVersionId))
             {
                 PastePreviewMapping preview = new PastePreviewMapping
                 {
@@ -189,9 +269,17 @@ public class ArchiveService
     private async Task<PasteCheckResponse> CheckSelectionAsync(VwCourseExam exam, int versionId, int sourceVersionId, PasteCheckRequest request)
     {
         PasteCheckResponse response = new PasteCheckResponse();
-        Dictionary<int, int> sourceItems = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == sourceVersionId && i.Placement == Placements.Main)
-            .ToDictionaryAsync(i => i.PaperItemId, i => i.SortOrder);
+        // ORIGINAL LINQ (kept for reference)
+        // Dictionary<int, int> sourceItems = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == sourceVersionId && i.Placement == Placements.Main)
+        //     .ToDictionaryAsync(i => i.PaperItemId, i => i.SortOrder);
+        List<SourceItemRow> sourceRows = await _db.Database
+            .SqlQuery<SourceItemRow>($@"
+                SELECT paper_item_id AS PaperItemId, sort_order AS SortOrder
+                FROM dbo.PAPER_ITEM
+                WHERE paper_version_id = {sourceVersionId} AND placement = N'MAIN'")
+            .ToListAsync();
+        Dictionary<int, int> sourceItems = sourceRows.ToDictionary(i => i.PaperItemId, i => i.SortOrder);
 
         HashSet<int> seen = new HashSet<int>();
         foreach (PasteQuestionRequest question in request.Questions)
@@ -227,10 +315,18 @@ public class ArchiveService
 
     private async Task<PasteImpactResponse> BuildImpactAsync(int versionId, int questionCount, decimal pastedMarks, int questionsWithIssues)
     {
-        var summary = await _db.VwPaperVersionSummaries.AsNoTracking()
-            .Where(s => s.PaperVersionId == versionId)
-            .Select(s => new { s.AddedMarks, s.RequiredMarksSnapshot })
-            .FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var summary = await _db.VwPaperVersionSummaries.AsNoTracking()
+        //     .Where(s => s.PaperVersionId == versionId)
+        //     .Select(s => new { s.AddedMarks, s.RequiredMarksSnapshot })
+        //     .FirstAsync();
+        List<MarksRow> marksRows = await _db.Database
+            .SqlQuery<MarksRow>($@"
+                SELECT TOP (1) added_marks AS AddedMarks, required_marks_snapshot AS RequiredMarksSnapshot
+                FROM dbo.vw_PaperVersionSummary
+                WHERE paper_version_id = {versionId}")
+            .ToListAsync();
+        MarksRow summary = marksRows.First();
 
         PasteImpactResponse impact = new PasteImpactResponse();
         impact.QuestionCount = questionCount;
@@ -286,17 +382,126 @@ public class ArchiveService
         }
 
         List<int> ids = sources.Select(s => s.SourceVersionId).ToList();
-        var summaries = await _db.VwPaperVersionSummaries.AsNoTracking()
-            .Where(s => ids.Contains(s.PaperVersionId))
-            .Select(s => new { s.PaperVersionId, s.MainQuestionCount, s.AddedMarks })
+        // ORIGINAL LINQ (kept for reference)
+        // var summaries = await _db.VwPaperVersionSummaries.AsNoTracking()
+        //     .Where(s => ids.Contains(s.PaperVersionId))
+        //     .Select(s => new { s.PaperVersionId, s.MainQuestionCount, s.AddedMarks })
+        //     .ToListAsync();
+        string idsJson = JsonSerializer.Serialize(ids);
+        List<SummaryRow> summaries = await _db.Database
+            .SqlQuery<SummaryRow>($@"
+                SELECT paper_version_id AS PaperVersionId, main_question_count AS MainQuestionCount, added_marks AS AddedMarks
+                FROM dbo.vw_PaperVersionSummary
+                WHERE paper_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({idsJson}))")
             .ToListAsync();
         foreach (ArchiveSourceResponse source in sources)
         {
-            var summary = summaries.FirstOrDefault(s => s.PaperVersionId == source.SourceVersionId);
+            SummaryRow? summary = summaries.FirstOrDefault(s => s.PaperVersionId == source.SourceVersionId);
             source.QuestionCount = summary?.MainQuestionCount ?? 0;
             source.Marks = summary?.AddedMarks ?? 0;
         }
 
         return sources.OrderByDescending(s => s.SessionName).ToList();
+    }
+
+    // * Rows returned by the raw SQL above
+    private class TopicRow
+    {
+        public int TopicId { get; set; }
+
+        public string TopicTitle { get; set; } = null!;
+    }
+
+    private class CloRow
+    {
+        public int ExamCloId { get; set; }
+
+        public int CloId { get; set; }
+
+        public string CloCode { get; set; } = null!;
+    }
+
+    private class ItemRow
+    {
+        public int PaperItemId { get; set; }
+
+        public int SortOrder { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public string PromptText { get; set; } = null!;
+
+        public string Difficulty { get; set; } = null!;
+    }
+
+    private class PartRow
+    {
+        public int QuestionPartId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int? ParentPartId { get; set; }
+
+        public string PartKind { get; set; } = null!;
+
+        public string PartLabel { get; set; } = null!;
+
+        public int PartOrder { get; set; }
+
+        public string PartText { get; set; } = null!;
+
+        public int? TopicId { get; set; }
+
+        public string? TopicTitle { get; set; }
+
+        public decimal? Marks { get; set; }
+
+        public string? Difficulty { get; set; }
+    }
+
+    private class MappingRow
+    {
+        public int QuestionVersionId { get; set; }
+
+        public int? QuestionPartId { get; set; }
+
+        public int CloId { get; set; }
+
+        public string CloCode { get; set; } = null!;
+    }
+
+    private class ImageCountRow
+    {
+        public int QuestionVersionId { get; set; }
+
+        public int Count { get; set; }
+    }
+
+    private class InstructionsRow
+    {
+        public string? Instructions { get; set; }
+    }
+
+    private class SourceItemRow
+    {
+        public int PaperItemId { get; set; }
+
+        public int SortOrder { get; set; }
+    }
+
+    private class MarksRow
+    {
+        public decimal? AddedMarks { get; set; }
+
+        public decimal RequiredMarksSnapshot { get; set; }
+    }
+
+    private class SummaryRow
+    {
+        public int PaperVersionId { get; set; }
+
+        public int? MainQuestionCount { get; set; }
+
+        public decimal? AddedMarks { get; set; }
     }
 }
