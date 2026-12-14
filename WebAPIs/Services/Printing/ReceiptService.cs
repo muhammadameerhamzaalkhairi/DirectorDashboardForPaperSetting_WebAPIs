@@ -27,27 +27,73 @@ public class ReceiptService
     // * Approved papers whose sealed packet has not been received yet
     public async Task<List<PendingReceiptItem>> GetPendingAsync()
     {
-        var papers = await _db.Papers.AsNoTracking()
-            .Where(p => p.DeletedAt == null && p.WorkflowStatus == "APPROVED")
-            .Select(p => new
-            {
-                p.PaperId,
-                p.CourseExam.Offering.Course.CourseCode,
-                p.CourseExam.Offering.Course.CourseTitle,
-                p.CourseExam.Offering.Session.SessionName,
-                p.CourseExam.ExamCycle.ExamType,
-                Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => new { a.SetterUserId, a.SetterUser.FullName }).FirstOrDefault()
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var papers = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.DeletedAt == null && p.WorkflowStatus == "APPROVED")
+        //     .Select(p => new
+        //     {
+        //         p.PaperId,
+        //         p.CourseExam.Offering.Course.CourseCode,
+        //         p.CourseExam.Offering.Course.CourseTitle,
+        //         p.CourseExam.Offering.Session.SessionName,
+        //         p.CourseExam.ExamCycle.ExamType,
+        //         Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => new { a.SetterUserId, a.SetterUser.FullName }).FirstOrDefault()
+        //     })
+        //     .ToListAsync();
+        List<PendingPaperRow> papers = await _db.Database
+            .SqlQuery<PendingPaperRow>($@"
+                SELECT
+                    p.paper_id AS PaperId,
+                    c.course_code AS CourseCode,
+                    c.course_title AS CourseTitle,
+                    s.session_name AS SessionName,
+                    cycle.exam_type AS ExamType,
+                    setter.setter_user_id AS SetterUserId,
+                    setter.full_name AS SetterName
+                FROM dbo.PAPER AS p
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                INNER JOIN dbo.COURSE AS c ON c.course_id = o.course_id
+                INNER JOIN dbo.ACADEMIC_SESSION AS s ON s.session_id = o.session_id
+                INNER JOIN dbo.EXAM_CYCLE AS cycle ON cycle.exam_cycle_id = ce.exam_cycle_id
+                OUTER APPLY (
+                    SELECT TOP (1) a.setter_user_id, u.full_name
+                    FROM dbo.PAPER_ASSIGNMENT AS a
+                    INNER JOIN dbo.APP_USER AS u ON u.user_id = a.setter_user_id
+                    WHERE a.paper_id = p.paper_id AND a.ended_at IS NULL
+                    ORDER BY a.assignment_id) AS setter
+                WHERE p.deleted_at IS NULL AND p.workflow_status = N'APPROVED'")
             .ToListAsync();
 
         List<PendingReceiptItem> pending = new List<PendingReceiptItem>();
-        foreach (var paper in papers)
+        foreach (PendingPaperRow paper in papers)
         {
             ApprovalInfo? approval = await _printService.FindApprovalAsync(paper.PaperId);
             if (approval == null)
             {
                 continue;
             }
+
+            // ORIGINAL LINQ (kept for reference)
+            // pending.Add(new PendingReceiptItem
+            // {
+            //     PaperId = paper.PaperId,
+            //     ApprovalReviewId = approval.ApprovalReviewId,
+            //     CourseCode = paper.CourseCode,
+            //     CourseTitle = paper.CourseTitle,
+            //     SessionName = paper.SessionName,
+            //     ExamType = paper.ExamType,
+            //     SetterUserId = paper.Setter?.SetterUserId ?? 0,
+            //     SetterName = paper.Setter?.FullName ?? "",
+            //     ApprovedAtUtc = approval.ApprovedAtUtc,
+            //     PdfGenerated = await _db.PrintExports.AsNoTracking().AnyAsync(e => e.ApprovalReviewId == approval.ApprovalReviewId)
+            // });
+            List<bool> pdfRows = await _db.Database
+                .SqlQuery<bool>($@"
+                    SELECT CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.PRINT_EXPORT WHERE approval_review_id = {approval.ApprovalReviewId}
+                    ) THEN 1 ELSE 0 END AS bit) AS Value")
+                .ToListAsync();
 
             pending.Add(new PendingReceiptItem
             {
@@ -57,10 +103,10 @@ public class ReceiptService
                 CourseTitle = paper.CourseTitle,
                 SessionName = paper.SessionName,
                 ExamType = paper.ExamType,
-                SetterUserId = paper.Setter?.SetterUserId ?? 0,
-                SetterName = paper.Setter?.FullName ?? "",
+                SetterUserId = paper.SetterUserId ?? 0,
+                SetterName = paper.SetterName ?? "",
                 ApprovedAtUtc = approval.ApprovedAtUtc,
-                PdfGenerated = await _db.PrintExports.AsNoTracking().AnyAsync(e => e.ApprovalReviewId == approval.ApprovalReviewId)
+                PdfGenerated = pdfRows[0]
             });
         }
 
@@ -113,10 +159,20 @@ public class ReceiptService
     // * Papers whose sealed packet Data Cell has recorded, newest first
     public async Task<List<HandoverStatusResponse>> GetReceivedAsync(ActorContext actor)
     {
-        List<int> paperIds = await _db.PhysicalReceipts.AsNoTracking()
-            .Where(r => r.ApprovalReview.ReviewedVersion.Paper.DeletedAt == null)
-            .Select(r => r.ApprovalReview.ReviewedVersion.PaperId)
-            .Distinct()
+        // ORIGINAL LINQ (kept for reference)
+        // List<int> paperIds = await _db.PhysicalReceipts.AsNoTracking()
+        //     .Where(r => r.ApprovalReview.ReviewedVersion.Paper.DeletedAt == null)
+        //     .Select(r => r.ApprovalReview.ReviewedVersion.PaperId)
+        //     .Distinct()
+        //     .ToListAsync();
+        List<int> paperIds = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT DISTINCT v.paper_id AS Value
+                FROM dbo.PHYSICAL_RECEIPT AS r
+                INNER JOIN dbo.REVIEW AS review ON review.review_id = r.approval_review_id
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = review.reviewed_version_id
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                WHERE p.deleted_at IS NULL")
             .ToListAsync();
 
         List<HandoverStatusResponse> received = new List<HandoverStatusResponse>();
@@ -126,5 +182,23 @@ public class ReceiptService
         }
 
         return received.OrderByDescending(r => r.Receipt?.ReceivedAtUtc).ToList();
+    }
+
+    // * An approved paper with its current setter (both setter columns are null when there is none)
+    private class PendingPaperRow
+    {
+        public int PaperId { get; set; }
+
+        public string CourseCode { get; set; } = null!;
+
+        public string CourseTitle { get; set; } = null!;
+
+        public string SessionName { get; set; } = null!;
+
+        public string ExamType { get; set; } = null!;
+
+        public int? SetterUserId { get; set; }
+
+        public string? SetterName { get; set; }
     }
 }
