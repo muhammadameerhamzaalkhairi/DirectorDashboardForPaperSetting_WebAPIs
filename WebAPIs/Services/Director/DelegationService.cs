@@ -28,20 +28,36 @@ public class DelegationService
     // * Director sees every delegation; anyone else sees only their own (same rule as dbo.usp_GetDelegations)
     public async Task<List<DelegationResponse>> GetDelegationsAsync(int actorId, bool actorIsDirector)
     {
-        var query = _db.DirectorDelegations.AsNoTracking().AsQueryable();
-        if (!actorIsDirector)
-        {
-            query = query.Where(d => d.DelegateUserId == actorId);
-        }
-
-        var rows = await query
-            .OrderByDescending(d => d.DelegationId)
-            .Select(d => new { d.DelegationId, d.DelegateUserId, d.DelegateUser.FullName, d.StartsAt, d.EndsAt, d.Reason, d.RevokedAt })
+        // ORIGINAL LINQ (kept for reference)
+        // var query = _db.DirectorDelegations.AsNoTracking().AsQueryable();
+        // if (!actorIsDirector)
+        // {
+        //     query = query.Where(d => d.DelegateUserId == actorId);
+        // }
+        //
+        // var rows = await query
+        //     .OrderByDescending(d => d.DelegationId)
+        //     .Select(d => new { d.DelegationId, d.DelegateUserId, d.DelegateUser.FullName, d.StartsAt, d.EndsAt, d.Reason, d.RevokedAt })
+        //     .ToListAsync();
+        List<DelegationRow> rows = await _db.Database
+            .SqlQuery<DelegationRow>($@"
+                SELECT
+                    d.delegation_id AS DelegationId,
+                    d.delegate_user_id AS DelegateUserId,
+                    u.full_name AS FullName,
+                    d.starts_at AS StartsAt,
+                    d.ends_at AS EndsAt,
+                    d.reason AS Reason,
+                    d.revoked_at AS RevokedAt
+                FROM dbo.DIRECTOR_DELEGATION AS d
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = d.delegate_user_id
+                WHERE ({actorIsDirector} = 1 OR d.delegate_user_id = {actorId})
+                ORDER BY d.delegation_id DESC")
             .ToListAsync();
 
         DateTime now = DateTime.UtcNow;
         List<DelegationResponse> delegations = new List<DelegationResponse>();
-        foreach (var row in rows)
+        foreach (DelegationRow row in rows)
         {
             DelegationResponse delegation = new DelegationResponse();
             delegation.DelegationId = row.DelegationId;
@@ -137,5 +153,23 @@ public class DelegationService
     private static DateTime TrimToSeconds(DateTime value)
     {
         return new DateTime(value.Ticks - value.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+    }
+
+    // * One delegation with the delegate's name
+    private class DelegationRow
+    {
+        public int DelegationId { get; set; }
+
+        public int DelegateUserId { get; set; }
+
+        public string FullName { get; set; } = null!;
+
+        public DateTime StartsAt { get; set; }
+
+        public DateTime EndsAt { get; set; }
+
+        public string? Reason { get; set; }
+
+        public DateTime? RevokedAt { get; set; }
     }
 }
