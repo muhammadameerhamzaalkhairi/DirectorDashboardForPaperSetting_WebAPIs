@@ -42,12 +42,37 @@ public class DirectorAuthority
     private async Task<int?> FindActiveDelegationAsync(int userId)
     {
         DateTime now = DateTime.UtcNow;
-        return await _db.DirectorDelegations.AsNoTracking()
-            .Where(d => d.DelegateUserId == userId && d.RevokedAt == null && d.StartsAt <= now && d.EndsAt > now
-                && d.DelegateUser.IsActive
-                && _db.VwActiveUserRoles.Any(r => r.UserRoleId == d.GrantorUserRoleId && r.RoleCode == RoleCodes.Director))
-            .OrderByDescending(d => d.DelegationId)
-            .Select(d => (int?)d.DelegationId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.DirectorDelegations.AsNoTracking()
+        //     .Where(d => d.DelegateUserId == userId && d.RevokedAt == null && d.StartsAt <= now && d.EndsAt > now
+        //         && d.DelegateUser.IsActive
+        //         && _db.VwActiveUserRoles.Any(r => r.UserRoleId == d.GrantorUserRoleId && r.RoleCode == RoleCodes.Director))
+        //     .OrderByDescending(d => d.DelegationId)
+        //     .Select(d => (int?)d.DelegationId)
+        //     .FirstOrDefaultAsync();
+        List<int> delegationIds = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) d.delegation_id AS Value
+                FROM dbo.DIRECTOR_DELEGATION AS d
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = d.delegate_user_id
+                WHERE d.delegate_user_id = {userId}
+                    AND d.revoked_at IS NULL
+                    AND d.starts_at <= {now}
+                    AND d.ends_at > {now}
+                    AND u.is_active = 1
+                    AND EXISTS (
+                        SELECT 1
+                        FROM dbo.vw_ActiveUserRole AS r
+                        WHERE r.user_role_id = d.grantor_user_role_id AND r.role_code = {RoleCodes.Director})
+                ORDER BY d.delegation_id DESC")
+            .ToListAsync();
+
+        // * No row means this user holds no active delegation
+        if (delegationIds.Count == 0)
+        {
+            return null;
+        }
+
+        return delegationIds[0];
     }
 }
