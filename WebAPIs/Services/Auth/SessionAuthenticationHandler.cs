@@ -58,9 +58,17 @@ public class SessionAuthenticationHandler : AuthenticationHandler<Authentication
         }
 
         // ! Re-check the account on every request so deactivation takes effect immediately
-        bool userIsActive = await _db.AppUsers
-            .AsNoTracking()
-            .AnyAsync(user => user.UserId == session.UserId && user.IsActive);
+        // ORIGINAL LINQ (kept for reference)
+        // bool userIsActive = await _db.AppUsers
+        //     .AsNoTracking()
+        //     .AnyAsync(user => user.UserId == session.UserId && user.IsActive);
+        List<bool> activeRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.APP_USER WHERE user_id = {session.UserId} AND is_active = 1
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool userIsActive = activeRows[0];
         if (!userIsActive)
         {
             _sessionStore.RemoveSessionsForUser(session.UserId);
@@ -74,9 +82,18 @@ public class SessionAuthenticationHandler : AuthenticationHandler<Authentication
         // ! Add the role claim only while the active role is still valid in vw_ActiveUserRole
         if (session.ActiveUserRoleId != null)
         {
-            VwActiveUserRole? activeRole = await _db.VwActiveUserRoles
+            // ORIGINAL LINQ (kept for reference)
+            // VwActiveUserRole? activeRole = await _db.VwActiveUserRoles
+            //     .AsNoTracking()
+            //     .FirstOrDefaultAsync(role => role.UserRoleId == session.ActiveUserRoleId && role.UserId == session.UserId);
+            List<VwActiveUserRole> activeRoleRows = await _db.VwActiveUserRoles
+                .FromSqlInterpolated($@"
+                    SELECT TOP (1) user_role_id, user_id, role_code, department_id
+                    FROM dbo.vw_ActiveUserRole
+                    WHERE user_role_id = {session.ActiveUserRoleId} AND user_id = {session.UserId}")
                 .AsNoTracking()
-                .FirstOrDefaultAsync(role => role.UserRoleId == session.ActiveUserRoleId && role.UserId == session.UserId);
+                .ToListAsync();
+            VwActiveUserRole? activeRole = activeRoleRows.Count > 0 ? activeRoleRows[0] : null;
 
             if (activeRole != null)
             {
