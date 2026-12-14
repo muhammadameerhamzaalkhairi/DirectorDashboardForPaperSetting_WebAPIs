@@ -1,5 +1,6 @@
 using System.Data;
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using WebAPIs.Data;
@@ -34,6 +35,109 @@ public class SubmissionService
         _directorAuthority = directorAuthority;
         _timeZone = timeZone;
         _logger = logger;
+    }
+
+    // * Rows returned by the raw SQL of the read methods
+    private class ChecklistVersionRow
+    {
+        public int PaperId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public DateTime? FrozenAt { get; set; }
+
+        public decimal RequiredMarksSnapshot { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+    }
+
+    private class MainItemRow
+    {
+        public int PaperItemId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+    }
+
+    private class ScoredPartRow
+    {
+        public int QuestionPartId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public string PartLabel { get; set; } = null!;
+
+        public int? TopicId { get; set; }
+
+        public decimal? Marks { get; set; }
+    }
+
+    private class CheckedMappingRow
+    {
+        public int MappingId { get; set; }
+
+        public int QuestionVersionId { get; set; }
+
+        public int? QuestionPartId { get; set; }
+
+        public string CloCode { get; set; } = null!;
+
+        public string? Status { get; set; }
+    }
+
+    private class CheckItemRow
+    {
+        public int PaperItemId { get; set; }
+
+        public string Placement { get; set; } = null!;
+
+        public int QuestionVersionId { get; set; }
+
+        public string PromptText { get; set; } = null!;
+    }
+
+    private class QuestionMappingRow
+    {
+        public int MappingId { get; set; }
+
+        public string? PartLabel { get; set; }
+
+        public string? PartText { get; set; }
+
+        public string CloCode { get; set; } = null!;
+
+        public string CloStatement { get; set; } = null!;
+
+        public string? CheckStatus { get; set; }
+
+        public string? Explanation { get; set; }
+
+        public string? CheckerVersion { get; set; }
+
+        public DateTime? CheckedAt { get; set; }
+    }
+
+    private class PaperDepartmentRow
+    {
+        public int PaperId { get; set; }
+
+        public int LeadDepartmentId { get; set; }
+    }
+
+    private class ExtensionRow
+    {
+        public int ExtensionId { get; set; }
+
+        public DateTime PreviousDueAt { get; set; }
+
+        public DateTime NewDueAt { get; set; }
+
+        public string Reason { get; set; } = null!;
+
+        public string FullName { get; set; } = null!;
+
+        public int? DelegationId { get; set; }
+
+        public DateTime ChangedAt { get; set; }
     }
 
     // ---------- Checklist and submit ----------
@@ -85,20 +189,55 @@ public class SubmissionService
     // * One checklist: draft state, deadline, total marks, scored parts, common topics, CLO mappings and CLO checks
     private async Task<SubmissionChecklistResponse> BuildChecklistAsync(int versionId, VwCourseExam exam)
     {
-        var version = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperVersionId == versionId)
-            .Select(v => new { v.PaperId, v.RevisionNumber, v.FrozenAt, v.RequiredMarksSnapshot, v.Paper.WorkflowStatus })
-            .FirstAsync();
-        int latestRevision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperId == version.PaperId).MaxAsync(v => v.RevisionNumber);
-        DateTime? dueAt = await _db.PaperAssignments.AsNoTracking()
-            .Where(a => a.PaperId == version.PaperId && a.EndedAt == null)
-            .Select(a => a.DueAt)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var version = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperVersionId == versionId)
+        //     .Select(v => new { v.PaperId, v.RevisionNumber, v.FrozenAt, v.RequiredMarksSnapshot, v.Paper.WorkflowStatus })
+        //     .FirstAsync();
+        List<ChecklistVersionRow> versionRows = await _db.Database
+            .SqlQuery<ChecklistVersionRow>($@"
+                SELECT TOP (1)
+                    v.paper_id AS PaperId,
+                    v.revision_number AS RevisionNumber,
+                    v.frozen_at AS FrozenAt,
+                    v.required_marks_snapshot AS RequiredMarksSnapshot,
+                    p.workflow_status AS WorkflowStatus
+                FROM dbo.PAPER_VERSION AS v
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                WHERE v.paper_version_id = {versionId}")
+            .ToListAsync();
+        ChecklistVersionRow version = versionRows.First();
+        // ORIGINAL LINQ (kept for reference)
+        // int latestRevision = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperId == version.PaperId).MaxAsync(v => v.RevisionNumber);
+        List<int> latestRevisions = await _db.Database
+            .SqlQuery<int>($@"SELECT MAX(revision_number) AS Value FROM dbo.PAPER_VERSION WHERE paper_id = {version.PaperId}")
+            .ToListAsync();
+        int latestRevision = latestRevisions[0];
+        // ORIGINAL LINQ (kept for reference)
+        // DateTime? dueAt = await _db.PaperAssignments.AsNoTracking()
+        //     .Where(a => a.PaperId == version.PaperId && a.EndedAt == null)
+        //     .Select(a => a.DueAt)
+        //     .FirstOrDefaultAsync();
+        List<DateTime?> dueRows = await _db.Database
+            .SqlQuery<DateTime?>($@"
+                SELECT TOP (1) due_at AS Value
+                FROM dbo.PAPER_ASSIGNMENT
+                WHERE paper_id = {version.PaperId} AND ended_at IS NULL")
+            .ToListAsync();
+        DateTime? dueAt = dueRows.Count > 0 ? dueRows[0] : null;
 
-        var items = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == versionId && i.Placement == Placements.Main)
-            .OrderBy(i => i.SortOrder)
-            .Select(i => new { i.PaperItemId, i.QuestionVersionId })
+        // ORIGINAL LINQ (kept for reference)
+        // var items = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == versionId && i.Placement == Placements.Main)
+        //     .OrderBy(i => i.SortOrder)
+        //     .Select(i => new { i.PaperItemId, i.QuestionVersionId })
+        //     .ToListAsync();
+        List<MainItemRow> items = await _db.Database
+            .SqlQuery<MainItemRow>($@"
+                SELECT paper_item_id AS PaperItemId, question_version_id AS QuestionVersionId
+                FROM dbo.PAPER_ITEM
+                WHERE paper_version_id = {versionId} AND placement = N'MAIN'
+                ORDER BY sort_order")
             .ToListAsync();
         Dictionary<int, int> numbers = new Dictionary<int, int>();
         for (int index = 0; index < items.Count; index++)
@@ -107,24 +246,56 @@ public class SubmissionService
         }
 
         List<int> questionVersionIds = items.Select(i => i.QuestionVersionId).ToList();
-        var parts = await _db.QuestionParts.AsNoTracking()
-            .Where(p => questionVersionIds.Contains(p.QuestionVersionId) && p.PartKind == "ITEM")
-            .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.PartLabel, p.TopicId, p.Marks })
+        // ORIGINAL LINQ (kept for reference)
+        // var parts = await _db.QuestionParts.AsNoTracking()
+        //     .Where(p => questionVersionIds.Contains(p.QuestionVersionId) && p.PartKind == "ITEM")
+        //     .Select(p => new { p.QuestionPartId, p.QuestionVersionId, p.PartLabel, p.TopicId, p.Marks })
+        //     .ToListAsync();
+        string questionVersionIdsJson = JsonSerializer.Serialize(questionVersionIds);
+        List<ScoredPartRow> parts = await _db.Database
+            .SqlQuery<ScoredPartRow>($@"
+                SELECT
+                    question_part_id AS QuestionPartId,
+                    question_version_id AS QuestionVersionId,
+                    part_label AS PartLabel,
+                    topic_id AS TopicId,
+                    marks AS Marks
+                FROM dbo.QUESTION_PART
+                WHERE question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))
+                    AND part_kind = N'ITEM'")
             .ToListAsync();
-        HashSet<int> commonTopics = (await _db.ExamCommonTopics.AsNoTracking()
-            .Where(t => t.CourseExamId == exam.CourseExamId)
-            .Select(t => t.TopicId)
+        // ORIGINAL LINQ (kept for reference)
+        // HashSet<int> commonTopics = (await _db.ExamCommonTopics.AsNoTracking()
+        //     .Where(t => t.CourseExamId == exam.CourseExamId)
+        //     .Select(t => t.TopicId)
+        //     .ToListAsync()).ToHashSet();
+        HashSet<int> commonTopics = (await _db.Database
+            .SqlQuery<int>($@"SELECT topic_id AS Value FROM dbo.EXAM_COMMON_TOPIC WHERE course_exam_id = {exam.CourseExamId}")
             .ToListAsync()).ToHashSet();
-        var mappings = await _db.CloMappings.AsNoTracking()
-            .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
-            .Select(m => new
-            {
-                m.MappingId,
-                m.QuestionVersionId,
-                m.QuestionPartId,
-                m.ExamClo.Clo.CloCode,
-                Status = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => c.CheckStatus).FirstOrDefault()
-            })
+        // ORIGINAL LINQ (kept for reference)
+        // var mappings = await _db.CloMappings.AsNoTracking()
+        //     .Where(m => questionVersionIds.Contains(m.QuestionVersionId))
+        //     .Select(m => new
+        //     {
+        //         m.MappingId,
+        //         m.QuestionVersionId,
+        //         m.QuestionPartId,
+        //         m.ExamClo.Clo.CloCode,
+        //         Status = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => c.CheckStatus).FirstOrDefault()
+        //     })
+        //     .ToListAsync();
+        List<CheckedMappingRow> mappings = await _db.Database
+            .SqlQuery<CheckedMappingRow>($@"
+                SELECT
+                    m.mapping_id AS MappingId,
+                    m.question_version_id AS QuestionVersionId,
+                    m.question_part_id AS QuestionPartId,
+                    c.clo_code AS CloCode,
+                    (SELECT TOP (1) k.check_status FROM dbo.vw_LatestCLOCheck AS k WHERE k.mapping_id = m.mapping_id) AS Status
+                FROM dbo.CLO_MAPPING AS m
+                INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                WHERE m.question_version_id IN (SELECT CAST(value AS int) FROM OPENJSON({questionVersionIdsJson}))")
             .ToListAsync();
 
         SubmissionChecklistResponse checklist = new SubmissionChecklistResponse();
@@ -169,16 +340,16 @@ public class SubmissionService
         ChecklistItemResponse scored = NewItem("scoredParts", "Every question has scored parts");
         ChecklistItemResponse topics = NewItem("commonTopics", "Common-topic coverage");
         ChecklistItemResponse mapped = NewItem("cloMappings", "Every scored part mapped to a CLO");
-        foreach (var item in items)
+        foreach (MainItemRow item in items)
         {
             int number = numbers[item.QuestionVersionId];
-            var itemParts = parts.Where(p => p.QuestionVersionId == item.QuestionVersionId).ToList();
+            List<ScoredPartRow> itemParts = parts.Where(p => p.QuestionVersionId == item.QuestionVersionId).ToList();
             if (itemParts.Count == 0)
             {
                 scored.Details.Add($"Q{number} has no part with marks.");
             }
 
-            foreach (var part in itemParts)
+            foreach (ScoredPartRow part in itemParts)
             {
                 if (part.TopicId == null || !commonTopics.Contains(part.TopicId.Value))
                 {
@@ -195,7 +366,7 @@ public class SubmissionService
 
         // * 7. Every claimed CLO mapping has an ALIGNED check
         ChecklistItemResponse checks = NewItem("cloChecks", "CLO checks aligned");
-        foreach (var mapping in mappings.OrderBy(m => numbers[m.QuestionVersionId]))
+        foreach (CheckedMappingRow mapping in mappings.OrderBy(m => numbers[m.QuestionVersionId]))
         {
             if (mapping.Status != AlignedStatus)
             {
@@ -210,10 +381,19 @@ public class SubmissionService
         // ? A frozen version was already submitted without open positions
         if (version.FrozenAt == null && await _workspace.AssignmentsAvailableAsync())
         {
-            var waiting = await _db.QuestionAssignments.AsNoTracking()
-                .Where(a => a.PaperId == version.PaperId && a.QuestionId == null && a.CancelledAt == null)
-                .OrderBy(a => a.SortOrder)
-                .Select(a => a.AssignedToUser.FullName)
+            // ORIGINAL LINQ (kept for reference)
+            // var waiting = await _db.QuestionAssignments.AsNoTracking()
+            //     .Where(a => a.PaperId == version.PaperId && a.QuestionId == null && a.CancelledAt == null)
+            //     .OrderBy(a => a.SortOrder)
+            //     .Select(a => a.AssignedToUser.FullName)
+            //     .ToListAsync();
+            List<string> waiting = await _db.Database
+                .SqlQuery<string>($@"
+                    SELECT u.full_name AS Value
+                    FROM dbo.QUESTION_ASSIGNMENT AS a
+                    INNER JOIN dbo.APP_USER AS u ON u.user_id = a.assigned_to_user_id
+                    WHERE a.paper_id = {version.PaperId} AND a.question_id IS NULL AND a.cancelled_at IS NULL
+                    ORDER BY a.sort_order")
                 .ToListAsync();
             ChecklistItemResponse assigned = NewItem("assignments", "Assigned questions written");
             foreach (string teacher in waiting)
@@ -244,33 +424,71 @@ public class SubmissionService
     public async Task<List<CloCheckResponse>> GetCloChecksAsync(ActorContext actor, int versionId)
     {
         await _workspace.RequireReaderAsync(actor, versionId);
-        var items = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == versionId && i.Placement != Placements.Trash)
-            .OrderBy(i => i.Placement).ThenBy(i => i.SortOrder)
-            .Select(i => new { i.PaperItemId, i.Placement, i.QuestionVersionId, i.QuestionVersion.PromptText })
+        // ORIGINAL LINQ (kept for reference)
+        // var items = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == versionId && i.Placement != Placements.Trash)
+        //     .OrderBy(i => i.Placement).ThenBy(i => i.SortOrder)
+        //     .Select(i => new { i.PaperItemId, i.Placement, i.QuestionVersionId, i.QuestionVersion.PromptText })
+        //     .ToListAsync();
+        List<CheckItemRow> items = await _db.Database
+            .SqlQuery<CheckItemRow>($@"
+                SELECT
+                    i.paper_item_id AS PaperItemId,
+                    i.placement AS Placement,
+                    i.question_version_id AS QuestionVersionId,
+                    v.prompt_text AS PromptText
+                FROM dbo.PAPER_ITEM AS i
+                INNER JOIN dbo.QUESTION_VERSION AS v ON v.question_version_id = i.question_version_id
+                WHERE i.paper_version_id = {versionId} AND i.placement <> N'TRASH'
+                ORDER BY i.placement, i.sort_order")
             .ToListAsync();
 
         List<CloCheckResponse> list = new List<CloCheckResponse>();
         foreach (string placement in new[] { Placements.Main, Placements.Extra })
         {
             int number = 0;
-            foreach (var item in items.Where(i => i.Placement == placement))
+            foreach (CheckItemRow item in items.Where(i => i.Placement == placement))
             {
                 number++;
-                var mappings = await _db.CloMappings.AsNoTracking()
-                    .Where(m => m.QuestionVersionId == item.QuestionVersionId)
-                    .OrderBy(m => m.MappingId)
-                    .Select(m => new
-                    {
-                        m.MappingId,
-                        PartLabel = m.QuestionPart == null ? null : m.QuestionPart.PartLabel,
-                        PartText = m.QuestionPart == null ? null : m.QuestionPart.PartText,
-                        m.ExamClo.Clo.CloCode,
-                        m.ExamClo.Clo.CloStatement,
-                        Latest = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => new { c.CheckStatus, c.Explanation, c.CheckerVersion, c.CheckedAt }).FirstOrDefault()
-                    })
+                // ORIGINAL LINQ (kept for reference)
+                // var mappings = await _db.CloMappings.AsNoTracking()
+                //     .Where(m => m.QuestionVersionId == item.QuestionVersionId)
+                //     .OrderBy(m => m.MappingId)
+                //     .Select(m => new
+                //     {
+                //         m.MappingId,
+                //         PartLabel = m.QuestionPart == null ? null : m.QuestionPart.PartLabel,
+                //         PartText = m.QuestionPart == null ? null : m.QuestionPart.PartText,
+                //         m.ExamClo.Clo.CloCode,
+                //         m.ExamClo.Clo.CloStatement,
+                //         Latest = _db.VwLatestClochecks.Where(c => c.MappingId == m.MappingId).Select(c => new { c.CheckStatus, c.Explanation, c.CheckerVersion, c.CheckedAt }).FirstOrDefault()
+                //     })
+                //     .ToListAsync();
+                List<QuestionMappingRow> mappings = await _db.Database
+                    .SqlQuery<QuestionMappingRow>($@"
+                        SELECT
+                            m.mapping_id AS MappingId,
+                            p.part_label AS PartLabel,
+                            p.part_text AS PartText,
+                            c.clo_code AS CloCode,
+                            c.clo_statement AS CloStatement,
+                            latest.check_status AS CheckStatus,
+                            latest.explanation AS Explanation,
+                            latest.checker_version AS CheckerVersion,
+                            latest.checked_at AS CheckedAt
+                        FROM dbo.CLO_MAPPING AS m
+                        LEFT JOIN dbo.QUESTION_PART AS p
+                            ON p.question_part_id = m.question_part_id AND p.question_version_id = m.question_version_id
+                        INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                        INNER JOIN dbo.CLO AS c ON c.clo_id = e.clo_id
+                        OUTER APPLY (
+                            SELECT TOP (1) k.check_status, k.explanation, k.checker_version, k.checked_at
+                            FROM dbo.vw_LatestCLOCheck AS k
+                            WHERE k.mapping_id = m.mapping_id) AS latest
+                        WHERE m.question_version_id = {item.QuestionVersionId}
+                        ORDER BY m.mapping_id")
                     .ToListAsync();
-                foreach (var mapping in mappings)
+                foreach (QuestionMappingRow mapping in mappings)
                 {
                     list.Add(new CloCheckResponse
                     {
@@ -283,10 +501,10 @@ public class SubmissionService
                         PartText = mapping.PartText,
                         CloCode = mapping.CloCode,
                         CloStatement = mapping.CloStatement,
-                        Status = mapping.Latest?.CheckStatus,
-                        Explanation = mapping.Latest?.Explanation,
-                        CheckedBy = mapping.Latest?.CheckerVersion,
-                        CheckedAtUtc = mapping.Latest == null ? null : DateTime.SpecifyKind(mapping.Latest.CheckedAt, DateTimeKind.Utc)
+                        Status = mapping.CheckStatus,
+                        Explanation = mapping.Explanation,
+                        CheckedBy = mapping.CheckerVersion,
+                        CheckedAtUtc = mapping.CheckedAt == null ? null : DateTime.SpecifyKind(mapping.CheckedAt.Value, DateTimeKind.Utc)
                     });
                 }
             }
@@ -378,27 +596,70 @@ public class SubmissionService
     // * Deadline changes of one paper, newest first (Director, the department's HOD, and the paper's teachers)
     public async Task<List<DeadlineChangeResponse>> GetDeadlineHistoryAsync(ActorContext actor, int paperId)
     {
-        var paper = await _db.Papers.AsNoTracking()
-            .Where(p => p.PaperId == paperId && p.DeletedAt == null)
-            .Select(p => new { p.PaperId, p.CourseExam.Offering.LeadDepartmentId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var paper = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.PaperId == paperId && p.DeletedAt == null)
+        //     .Select(p => new { p.PaperId, p.CourseExam.Offering.LeadDepartmentId })
+        //     .FirstOrDefaultAsync();
+        List<PaperDepartmentRow> paperRows = await _db.Database
+            .SqlQuery<PaperDepartmentRow>($@"
+                SELECT TOP (1) p.paper_id AS PaperId, o.lead_department_id AS LeadDepartmentId
+                FROM dbo.PAPER AS p
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                WHERE p.paper_id = {paperId} AND p.deleted_at IS NULL")
+            .ToListAsync();
+        PaperDepartmentRow? paper = paperRows.Count > 0 ? paperRows[0] : null;
         if (paper == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper not found.");
         }
 
+        // ORIGINAL LINQ (kept for reference)
+        // bool allowed = await _directorAuthority.HasAuthorityAsync(actor)
+        //     || (actor.IsRole(RoleCodes.Hod) && (actor.DepartmentId == null || actor.DepartmentId == paper.LeadDepartmentId))
+        //     || (actor.IsRole(RoleCodes.Teacher) && await _db.PaperParticipants.AsNoTracking().AnyAsync(p => p.PaperId == paperId && p.TeacherUserId == actor.UserId && p.LeftAt == null));
         bool allowed = await _directorAuthority.HasAuthorityAsync(actor)
-            || (actor.IsRole(RoleCodes.Hod) && (actor.DepartmentId == null || actor.DepartmentId == paper.LeadDepartmentId))
-            || (actor.IsRole(RoleCodes.Teacher) && await _db.PaperParticipants.AsNoTracking().AnyAsync(p => p.PaperId == paperId && p.TeacherUserId == actor.UserId && p.LeftAt == null));
+            || (actor.IsRole(RoleCodes.Hod) && (actor.DepartmentId == null || actor.DepartmentId == paper.LeadDepartmentId));
+        if (!allowed && actor.IsRole(RoleCodes.Teacher))
+        {
+            // * A teacher is allowed only while a current participant of the paper
+            List<bool> participantRows = await _db.Database
+                .SqlQuery<bool>($@"
+                    SELECT CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.PAPER_PARTICIPANT
+                        WHERE paper_id = {paperId} AND teacher_user_id = {actor.UserId} AND left_at IS NULL
+                    ) THEN 1 ELSE 0 END AS bit) AS Value")
+                .ToListAsync();
+            allowed = participantRows[0];
+        }
+
         if (!allowed)
         {
             throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "You do not have access to this paper.");
         }
 
-        var rows = await _db.PaperDeadlineExtensions.AsNoTracking()
-            .Where(h => h.Assignment.PaperId == paperId)
-            .OrderByDescending(h => h.ExtensionId)
-            .Select(h => new { h.ExtensionId, h.PreviousDueAt, h.NewDueAt, h.Reason, h.ChangedByUser.FullName, h.DelegationId, h.ChangedAt })
+        // ORIGINAL LINQ (kept for reference)
+        // var rows = await _db.PaperDeadlineExtensions.AsNoTracking()
+        //     .Where(h => h.Assignment.PaperId == paperId)
+        //     .OrderByDescending(h => h.ExtensionId)
+        //     .Select(h => new { h.ExtensionId, h.PreviousDueAt, h.NewDueAt, h.Reason, h.ChangedByUser.FullName, h.DelegationId, h.ChangedAt })
+        //     .ToListAsync();
+        List<ExtensionRow> rows = await _db.Database
+            .SqlQuery<ExtensionRow>($@"
+                SELECT
+                    h.extension_id AS ExtensionId,
+                    h.previous_due_at AS PreviousDueAt,
+                    h.new_due_at AS NewDueAt,
+                    h.reason AS Reason,
+                    u.full_name AS FullName,
+                    h.delegation_id AS DelegationId,
+                    h.changed_at AS ChangedAt
+                FROM dbo.PAPER_DEADLINE_EXTENSION AS h
+                INNER JOIN dbo.PAPER_ASSIGNMENT AS a ON a.assignment_id = h.assignment_id
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = h.changed_by_user_id
+                WHERE a.paper_id = {paperId}
+                ORDER BY h.extension_id DESC")
             .ToListAsync();
         return rows.Select(h => new DeadlineChangeResponse
         {
