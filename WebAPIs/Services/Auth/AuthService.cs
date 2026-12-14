@@ -89,10 +89,19 @@ public class AuthService
     private async Task<List<UserRoleResponse>> GetActiveRolesAsync(int userId)
     {
         // ? vw_ActiveUserRole keeps only active users and roles inside their validity dates
+        // ORIGINAL LINQ (kept for reference)
+        // List<VwActiveUserRole> rows = await _db.VwActiveUserRoles
+        //     .AsNoTracking()
+        //     .Where(role => role.UserId == userId)
+        //     .OrderBy(role => role.UserRoleId)
+        //     .ToListAsync();
         List<VwActiveUserRole> rows = await _db.VwActiveUserRoles
+            .FromSqlInterpolated($@"
+                SELECT user_role_id, user_id, role_code, department_id
+                FROM dbo.vw_ActiveUserRole
+                WHERE user_id = {userId}
+                ORDER BY user_role_id")
             .AsNoTracking()
-            .Where(role => role.UserId == userId)
-            .OrderBy(role => role.UserRoleId)
             .ToListAsync();
 
         List<UserRoleResponse> roles = new List<UserRoleResponse>();
@@ -112,10 +121,18 @@ public class AuthService
     private async Task<SessionInfoResponse> BuildSessionInfoAsync(int userId, int? activeUserRoleId, List<UserRoleResponse> roles)
     {
         // ! Select only display columns so the password hash is never read
-        var user = await _db.AppUsers.AsNoTracking()
-            .Where(u => u.UserId == userId)
-            .Select(u => new { u.UserId, u.FullName, u.Email })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var user = await _db.AppUsers.AsNoTracking()
+        //     .Where(u => u.UserId == userId)
+        //     .Select(u => new { u.UserId, u.FullName, u.Email })
+        //     .FirstOrDefaultAsync();
+        List<SessionUserRow> userRows = await _db.Database
+            .SqlQuery<SessionUserRow>($@"
+                SELECT TOP (1) user_id AS UserId, full_name AS FullName, email AS Email
+                FROM dbo.APP_USER
+                WHERE user_id = {userId}")
+            .ToListAsync();
+        SessionUserRow? user = userRows.Count > 0 ? userRows[0] : null;
         if (user == null)
         {
             throw new ApiException(StatusCodes.Status401Unauthorized, ErrorCodes.SignInRequired, "Sign in to continue.");
@@ -128,5 +145,15 @@ public class AuthService
         info.Roles = roles;
         info.ActiveRole = roles.FirstOrDefault(role => role.UserRoleId == activeUserRoleId);
         return info;
+    }
+
+    // * One row of the signed-in user's display columns
+    private class SessionUserRow
+    {
+        public int UserId { get; set; }
+
+        public string FullName { get; set; } = null!;
+
+        public string Email { get; set; } = null!;
     }
 }
