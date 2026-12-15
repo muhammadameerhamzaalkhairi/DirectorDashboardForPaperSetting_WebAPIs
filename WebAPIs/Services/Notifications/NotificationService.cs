@@ -162,28 +162,63 @@ public class NotificationService
     // ! Never the commenter; one notification per person
     public async Task NotifyNewCommentAsync(int commentId)
     {
-        var comment = await _db.Comments.AsNoTracking()
-            .Where(c => c.CommentId == commentId)
-            .Select(c => new
-            {
-                c.CommentId,
-                c.AuthorUserId,
-                AuthorName = c.AuthorUser.FullName,
-                c.CommentText,
-                c.PaperItemId,
-                c.ParentCommentId,
-                c.PaperVersion.PaperId,
-                CourseCode = c.PaperVersion.Paper.CourseExam.Offering.Course.CourseCode,
-                ExamType = c.PaperVersion.Paper.CourseExam.ExamCycle.ExamType,
-                QuestionNumber = c.PaperItem == null ? (int?)null : c.PaperItem.SortOrder
-            })
-            .FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var comment = await _db.Comments.AsNoTracking()
+        //     .Where(c => c.CommentId == commentId)
+        //     .Select(c => new
+        //     {
+        //         c.CommentId,
+        //         c.AuthorUserId,
+        //         AuthorName = c.AuthorUser.FullName,
+        //         c.CommentText,
+        //         c.PaperItemId,
+        //         c.ParentCommentId,
+        //         c.PaperVersion.PaperId,
+        //         CourseCode = c.PaperVersion.Paper.CourseExam.Offering.Course.CourseCode,
+        //         ExamType = c.PaperVersion.Paper.CourseExam.ExamCycle.ExamType,
+        //         QuestionNumber = c.PaperItem == null ? (int?)null : c.PaperItem.SortOrder
+        //     })
+        //     .FirstAsync();
+        List<NewCommentRow> commentRows = await _db.Database
+            .SqlQuery<NewCommentRow>($@"
+                SELECT TOP (1)
+                    c.comment_id AS CommentId,
+                    c.author_user_id AS AuthorUserId,
+                    u.full_name AS AuthorName,
+                    c.comment_text AS CommentText,
+                    c.paper_item_id AS PaperItemId,
+                    c.parent_comment_id AS ParentCommentId,
+                    v.paper_id AS PaperId,
+                    course.course_code AS CourseCode,
+                    cycle.exam_type AS ExamType,
+                    item.sort_order AS QuestionNumber
+                FROM dbo.COMMENT AS c
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = c.author_user_id
+                INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = c.paper_version_id
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = p.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                INNER JOIN dbo.COURSE AS course ON course.course_id = o.course_id
+                INNER JOIN dbo.EXAM_CYCLE AS cycle ON cycle.exam_cycle_id = ce.exam_cycle_id
+                LEFT JOIN dbo.PAPER_ITEM AS item ON item.paper_item_id = c.paper_item_id
+                WHERE c.comment_id = {commentId}")
+            .ToListAsync();
+        // ? First() throws when the comment does not exist, as FirstAsync did
+        NewCommentRow comment = commentRows.First();
 
         HashSet<int> recipients = new HashSet<int>();
-        int? setter = await _db.PaperAssignments.AsNoTracking()
-            .Where(a => a.PaperId == comment.PaperId && a.EndedAt == null)
-            .Select(a => (int?)a.SetterUserId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? setter = await _db.PaperAssignments.AsNoTracking()
+        //     .Where(a => a.PaperId == comment.PaperId && a.EndedAt == null)
+        //     .Select(a => (int?)a.SetterUserId)
+        //     .FirstOrDefaultAsync();
+        List<int?> setterRows = await _db.Database
+            .SqlQuery<int?>($@"
+                SELECT TOP (1) setter_user_id AS Value
+                FROM dbo.PAPER_ASSIGNMENT
+                WHERE paper_id = {comment.PaperId} AND ended_at IS NULL")
+            .ToListAsync();
+        int? setter = setterRows.Count > 0 ? setterRows[0] : null;
         if (setter != null)
         {
             recipients.Add(setter.Value);
@@ -194,7 +229,15 @@ public class NotificationService
         int hops = 0;
         while (parentId != null && hops < 20)
         {
-            var parent = await _db.Comments.AsNoTracking().Where(c => c.CommentId == parentId).Select(c => new { c.AuthorUserId, c.ParentCommentId }).FirstOrDefaultAsync();
+            // ORIGINAL LINQ (kept for reference)
+            // var parent = await _db.Comments.AsNoTracking().Where(c => c.CommentId == parentId).Select(c => new { c.AuthorUserId, c.ParentCommentId }).FirstOrDefaultAsync();
+            List<ParentCommentRow> parentRows = await _db.Database
+                .SqlQuery<ParentCommentRow>($@"
+                    SELECT TOP (1) author_user_id AS AuthorUserId, parent_comment_id AS ParentCommentId
+                    FROM dbo.COMMENT
+                    WHERE comment_id = {parentId}")
+                .ToListAsync();
+            ParentCommentRow? parent = parentRows.Count > 0 ? parentRows[0] : null;
             if (parent == null)
             {
                 break;
@@ -217,20 +260,72 @@ public class NotificationService
         string message = $"{comment.AuthorName} {kind} {where} of {comment.CourseCode} {comment.ExamType}: \"{preview}\"";
 
         DateTime now = DateTime.UtcNow;
-        foreach (int recipient in recipients)
+        // ORIGINAL LINQ (kept for reference)
+        // foreach (int recipient in recipients)
+        // {
+        //     _db.Notifications.Add(new Notification
+        //     {
+        //         RecipientUserId = recipient,
+        //         PaperId = comment.PaperId,
+        //         EventType = NotificationEvents.NewComment,
+        //         MessageText = message,
+        //         CreatedAt = now
+        //     });
+        // }
+        //
+        // await _db.SaveChangesAsync();
+        // * All notifications are saved together or not at all, as SaveChanges did
+        try
         {
-            _db.Notifications.Add(new Notification
+            await using var transaction = await _db.Database.BeginTransactionAsync();
+            foreach (int recipient in recipients)
             {
-                RecipientUserId = recipient,
-                PaperId = comment.PaperId,
-                EventType = NotificationEvents.NewComment,
-                MessageText = message,
-                CreatedAt = now
-            });
+                await _db.Database.ExecuteSqlInterpolatedAsync($@"
+                    INSERT INTO dbo.NOTIFICATION (recipient_user_id, paper_id, delegation_id, event_type, message_text, created_at, read_at)
+                    VALUES ({recipient}, {comment.PaperId}, NULL, {NotificationEvents.NewComment}, {message}, {now}, NULL)");
+            }
+
+            await transaction.CommitAsync();
+        }
+        catch (SqlException exception)
+        {
+            // ? SaveChanges reported database errors as DbUpdateException; ERROR_LOG keeps the same message
+            throw new DbUpdateException("An error occurred while saving the entity changes. See the inner exception for details.", exception);
         }
 
-        await _db.SaveChangesAsync();
         _signal.Wake();
         _logger.LogInformation("Comment {CommentId} notified {Count} recipient(s)", commentId, recipients.Count);
+    }
+
+    // * The new comment with what the message needs
+    private class NewCommentRow
+    {
+        public int CommentId { get; set; }
+
+        public int AuthorUserId { get; set; }
+
+        public string AuthorName { get; set; } = null!;
+
+        public string CommentText { get; set; } = null!;
+
+        public int? PaperItemId { get; set; }
+
+        public int? ParentCommentId { get; set; }
+
+        public int PaperId { get; set; }
+
+        public string CourseCode { get; set; } = null!;
+
+        public string ExamType { get; set; } = null!;
+
+        public int? QuestionNumber { get; set; }
+    }
+
+    // * One earlier comment of the thread
+    private class ParentCommentRow
+    {
+        public int AuthorUserId { get; set; }
+
+        public int? ParentCommentId { get; set; }
     }
 }
