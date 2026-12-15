@@ -168,10 +168,19 @@ public class SubmissionService
             new SqlParameter("@VersionId", SqlDbType.Int) { Value = versionId },
             new SqlParameter("@ExpectedRowVersion", SqlDbType.Binary, 8) { Value = PaperWorkspaceService.RowVersionBytes(request.ExpectedRowVersion) });
 
-        var version = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperVersionId == versionId)
-            .Select(v => new { v.PaperId, v.RevisionNumber, v.Paper.WorkflowStatus })
-            .FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var version = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperVersionId == versionId)
+        //     .Select(v => new { v.PaperId, v.RevisionNumber, v.Paper.WorkflowStatus })
+        //     .FirstAsync();
+        List<SubmittedVersionRow> submittedRows = await _db.Database
+            .SqlQuery<SubmittedVersionRow>($@"
+                SELECT TOP (1) v.paper_id AS PaperId, v.revision_number AS RevisionNumber, p.workflow_status AS WorkflowStatus
+                FROM dbo.PAPER_VERSION AS v
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = v.paper_id
+                WHERE v.paper_version_id = {versionId}")
+            .ToListAsync();
+        SubmittedVersionRow version = submittedRows.First();
         SubmissionResultResponse result = new SubmissionResultResponse
         {
             SubmissionId = Convert.ToInt32(row["submission_id"]),
@@ -516,10 +525,21 @@ public class SubmissionService
     // * HOD records an explained alignment decision for one mapping (dbo.usp_ReviewCLOMapping)
     public async Task<CloCheckResponse> RecordCloCheckAsync(ActorContext actor, int mappingId, RecordCloCheckRequest request)
     {
-        var mapping = await _db.CloMappings.AsNoTracking()
-            .Where(m => m.MappingId == mappingId)
-            .Select(m => new { m.MappingId, m.ExamClo.CourseExam.Offering.LeadDepartmentId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var mapping = await _db.CloMappings.AsNoTracking()
+        //     .Where(m => m.MappingId == mappingId)
+        //     .Select(m => new { m.MappingId, m.ExamClo.CourseExam.Offering.LeadDepartmentId })
+        //     .FirstOrDefaultAsync();
+        List<MappingDepartmentRow> mappingRows = await _db.Database
+            .SqlQuery<MappingDepartmentRow>($@"
+                SELECT TOP (1) m.mapping_id AS MappingId, o.lead_department_id AS LeadDepartmentId
+                FROM dbo.CLO_MAPPING AS m
+                INNER JOIN dbo.EXAM_CLO AS e ON e.exam_clo_id = m.exam_clo_id
+                INNER JOIN dbo.COURSE_EXAM AS ce ON ce.course_exam_id = e.course_exam_id
+                INNER JOIN dbo.COURSE_OFFERING AS o ON o.offering_id = ce.offering_id
+                WHERE m.mapping_id = {mappingId}")
+            .ToListAsync();
+        MappingDepartmentRow? mapping = mappingRows.Count > 0 ? mappingRows[0] : null;
         if (mapping == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "CLO mapping not found.");
@@ -538,7 +558,16 @@ public class SubmissionService
             new SqlParameter("@Explanation", SqlDbType.NVarChar, -1) { Value = request.Explanation.Trim() });
 
         _logger.LogInformation("HOD {UserId} recorded {Status} for CLO mapping {MappingId}", actor.UserId, request.Status, mappingId);
-        var latest = await _db.VwLatestClochecks.AsNoTracking().Where(c => c.MappingId == mappingId).FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var latest = await _db.VwLatestClochecks.AsNoTracking().Where(c => c.MappingId == mappingId).FirstAsync();
+        List<VwLatestClocheck> latestRows = await _db.VwLatestClochecks
+            .FromSqlInterpolated($@"
+                SELECT TOP (1) check_id, mapping_id, check_status, explanation, checker_version, checked_at
+                FROM dbo.vw_LatestCLOCheck
+                WHERE mapping_id = {mappingId}")
+            .AsNoTracking()
+            .ToListAsync();
+        VwLatestClocheck latest = latestRows.First();
         return new CloCheckResponse
         {
             MappingId = mappingId,
@@ -555,10 +584,19 @@ public class SubmissionService
     public async Task<DeadlineChangeResponse> ExtendDeadlineAsync(ActorContext actor, int paperId, ExtendDeadlineRequest request)
     {
         int? delegationId = await _directorAuthority.RequireAsync(actor);
-        var assignment = await _db.PaperAssignments.AsNoTracking()
-            .Where(a => a.PaperId == paperId && a.EndedAt == null && a.Paper.DeletedAt == null)
-            .Select(a => new { a.AssignmentId, a.DueAt, a.Paper.WorkflowStatus })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var assignment = await _db.PaperAssignments.AsNoTracking()
+        //     .Where(a => a.PaperId == paperId && a.EndedAt == null && a.Paper.DeletedAt == null)
+        //     .Select(a => new { a.AssignmentId, a.DueAt, a.Paper.WorkflowStatus })
+        //     .FirstOrDefaultAsync();
+        List<OpenAssignmentRow> assignmentRows = await _db.Database
+            .SqlQuery<OpenAssignmentRow>($@"
+                SELECT TOP (1) a.assignment_id AS AssignmentId, a.due_at AS DueAt, p.workflow_status AS WorkflowStatus
+                FROM dbo.PAPER_ASSIGNMENT AS a
+                INNER JOIN dbo.PAPER AS p ON p.paper_id = a.paper_id
+                WHERE a.paper_id = {paperId} AND a.ended_at IS NULL AND p.deleted_at IS NULL")
+            .ToListAsync();
+        OpenAssignmentRow? assignment = assignmentRows.Count > 0 ? assignmentRows[0] : null;
         if (assignment == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "This paper has no current setter.");
@@ -673,5 +711,33 @@ public class SubmissionService
             DelegationId = h.DelegationId,
             ChangedAtUtc = DateTime.SpecifyKind(h.ChangedAt, DateTimeKind.Utc)
         }).ToList();
+    }
+
+    // * A version that has just been submitted
+    private class SubmittedVersionRow
+    {
+        public int PaperId { get; set; }
+
+        public int RevisionNumber { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+    }
+
+    // * A CLO mapping with the department that leads its course
+    private class MappingDepartmentRow
+    {
+        public int MappingId { get; set; }
+
+        public int LeadDepartmentId { get; set; }
+    }
+
+    // * The current assignment of a paper
+    private class OpenAssignmentRow
+    {
+        public int AssignmentId { get; set; }
+
+        public DateTime? DueAt { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
     }
 }
