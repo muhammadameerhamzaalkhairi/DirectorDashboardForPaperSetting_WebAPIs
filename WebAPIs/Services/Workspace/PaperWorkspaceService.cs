@@ -121,6 +121,32 @@ public class PaperWorkspaceService
         public int PaperId { get; set; }
     }
 
+    // * The question a save replaces
+    private class EditedItemRow
+    {
+        public string Placement { get; set; } = null!;
+
+        public int QuestionId { get; set; }
+
+        public int AuthorUserId { get; set; }
+    }
+
+    // * A question in the draft
+    private class LiveItemRow
+    {
+        public string Placement { get; set; } = null!;
+
+        public int QuestionVersionId { get; set; }
+    }
+
+    // * The token and frozen state of a version
+    private class VersionTokenRow
+    {
+        public byte[] RowVersion { get; set; } = null!;
+
+        public DateTime? FrozenAt { get; set; }
+    }
+
     private class AttachmentFileRow
     {
         public string StorageKey { get; set; } = null!;
@@ -512,8 +538,18 @@ public class PaperWorkspaceService
         {
             // ! Only the assigned teacher fills an open position; it always goes into the Full Paper
             await RequireAssignmentsAsync();
-            bool mine = await _db.QuestionAssignments.AsNoTracking().AnyAsync(a => a.QuestionAssignmentId == request.QuestionAssignmentId
-                && a.PaperId == context.PaperId && a.AssignedToUserId == actor.UserId && a.QuestionId == null && a.CancelledAt == null);
+            // ORIGINAL LINQ (kept for reference)
+            // bool mine = await _db.QuestionAssignments.AsNoTracking().AnyAsync(a => a.QuestionAssignmentId == request.QuestionAssignmentId
+            //     && a.PaperId == context.PaperId && a.AssignedToUserId == actor.UserId && a.QuestionId == null && a.CancelledAt == null);
+            List<bool> mineRows = await _db.Database
+                .SqlQuery<bool>($@"
+                    SELECT CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.QUESTION_ASSIGNMENT
+                        WHERE question_assignment_id = {request.QuestionAssignmentId} AND paper_id = {context.PaperId}
+                            AND assigned_to_user_id = {actor.UserId} AND question_id IS NULL AND cancelled_at IS NULL
+                    ) THEN 1 ELSE 0 END AS bit) AS Value")
+                .ToListAsync();
+            bool mine = mineRows[0];
             if (paperItemId != null || !mine)
             {
                 throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "This question is not assigned to you.");
@@ -531,10 +567,20 @@ public class PaperWorkspaceService
         }
         else
         {
-            var item = await _db.PaperItems.AsNoTracking()
-                .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
-                .Select(i => new { i.Placement, i.QuestionVersion.QuestionId, i.QuestionVersion.Question.AuthorUserId })
-                .FirstOrDefaultAsync();
+            // ORIGINAL LINQ (kept for reference)
+            // var item = await _db.PaperItems.AsNoTracking()
+            //     .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
+            //     .Select(i => new { i.Placement, i.QuestionVersion.QuestionId, i.QuestionVersion.Question.AuthorUserId })
+            //     .FirstOrDefaultAsync();
+            List<EditedItemRow> editedRows = await _db.Database
+                .SqlQuery<EditedItemRow>($@"
+                    SELECT TOP (1) i.placement AS Placement, v.question_id AS QuestionId, q.author_user_id AS AuthorUserId
+                    FROM dbo.PAPER_ITEM AS i
+                    INNER JOIN dbo.QUESTION_VERSION AS v ON v.question_version_id = i.question_version_id
+                    INNER JOIN dbo.QUESTION AS q ON q.question_id = v.question_id
+                    WHERE i.paper_item_id = {paperItemId} AND i.paper_version_id = {versionId}")
+                .ToListAsync();
+            EditedItemRow? item = editedRows.Count > 0 ? editedRows[0] : null;
             if (item == null || item.Placement == Placements.Trash)
             {
                 throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found in this draft.");
@@ -731,8 +777,18 @@ public class PaperWorkspaceService
 
     private async Task RequireOpenAssignmentAsync(int paperId, int assignmentId)
     {
-        bool open = await _db.QuestionAssignments.AsNoTracking()
-            .AnyAsync(a => a.QuestionAssignmentId == assignmentId && a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null);
+        // ORIGINAL LINQ (kept for reference)
+        // bool open = await _db.QuestionAssignments.AsNoTracking()
+        //     .AnyAsync(a => a.QuestionAssignmentId == assignmentId && a.PaperId == paperId && a.QuestionId == null && a.CancelledAt == null);
+        List<bool> openRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.QUESTION_ASSIGNMENT
+                    WHERE question_assignment_id = {assignmentId} AND paper_id = {paperId}
+                        AND question_id IS NULL AND cancelled_at IS NULL
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool open = openRows[0];
         if (!open)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "This assignment is already closed.");
@@ -769,9 +825,16 @@ public class PaperWorkspaceService
     public async Task<DraftChangeResponse> ReorderItemsAsync(ActorContext actor, int versionId, ReorderItemsRequest request)
     {
         VersionContext context = await LoadSetterContextAsync(actor, versionId, request.ExpectedRowVersion);
-        List<int> tabItems = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperVersionId == versionId && i.Placement == request.Placement)
-            .Select(i => i.PaperItemId)
+        // ORIGINAL LINQ (kept for reference)
+        // List<int> tabItems = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperVersionId == versionId && i.Placement == request.Placement)
+        //     .Select(i => i.PaperItemId)
+        //     .ToListAsync();
+        List<int> tabItems = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT paper_item_id AS Value
+                FROM dbo.PAPER_ITEM
+                WHERE paper_version_id = {versionId} AND placement = {request.Placement}")
             .ToListAsync();
         if (request.PaperItemIds.Count != request.PaperItemIds.Distinct().Count() || !tabItems.OrderBy(i => i).SequenceEqual(request.PaperItemIds.OrderBy(i => i)))
         {
@@ -791,10 +854,18 @@ public class PaperWorkspaceService
     public async Task<DraftChangeResponse> SetTrashAsync(ActorContext actor, int versionId, int paperItemId, bool restore, string expectedRowVersion)
     {
         VersionContext context = await LoadSetterContextAsync(actor, versionId, expectedRowVersion);
-        string? placement = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
-            .Select(i => i.Placement)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // string? placement = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
+        //     .Select(i => i.Placement)
+        //     .FirstOrDefaultAsync();
+        List<string> placementRows = await _db.Database
+            .SqlQuery<string>($@"
+                SELECT TOP (1) placement AS Value
+                FROM dbo.PAPER_ITEM
+                WHERE paper_item_id = {paperItemId} AND paper_version_id = {versionId}")
+            .ToListAsync();
+        string? placement = placementRows.Count > 0 ? placementRows[0] : null;
         if (placement == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found in this draft.");
@@ -831,10 +902,18 @@ public class PaperWorkspaceService
         int? partId = null;
         if (partKey != null)
         {
-            partId = await _db.QuestionParts.AsNoTracking()
-                .Where(p => p.QuestionVersionId == questionVersionId && p.PartOrder == partKey)
-                .Select(p => (int?)p.QuestionPartId)
-                .FirstOrDefaultAsync();
+            // ORIGINAL LINQ (kept for reference)
+            // partId = await _db.QuestionParts.AsNoTracking()
+            //     .Where(p => p.QuestionVersionId == questionVersionId && p.PartOrder == partKey)
+            //     .Select(p => (int?)p.QuestionPartId)
+            //     .FirstOrDefaultAsync();
+            List<int> partRows = await _db.Database
+                .SqlQuery<int>($@"
+                    SELECT TOP (1) question_part_id AS Value
+                    FROM dbo.QUESTION_PART
+                    WHERE question_version_id = {questionVersionId} AND part_order = {partKey}")
+                .ToListAsync();
+            partId = partRows.Count > 0 ? partRows[0] : null;
             if (partId == null)
             {
                 throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, $"The question has no part with key {partKey}.");
@@ -860,10 +939,26 @@ public class PaperWorkspaceService
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Attach a PNG, JPEG or WebP image.");
         }
 
-        int order = displayOrder ?? (await _db.QuestionAttachments.AsNoTracking()
-            .Where(a => a.QuestionVersionId == questionVersionId)
-            .Select(a => (int?)a.DisplayOrder)
-            .MaxAsync() ?? 0) + 1;
+        // ORIGINAL LINQ (kept for reference)
+        // int order = displayOrder ?? (await _db.QuestionAttachments.AsNoTracking()
+        //     .Where(a => a.QuestionVersionId == questionVersionId)
+        //     .Select(a => (int?)a.DisplayOrder)
+        //     .MaxAsync() ?? 0) + 1;
+        int order;
+        if (displayOrder != null)
+        {
+            order = displayOrder.Value;
+        }
+        else
+        {
+            List<int?> highest = await _db.Database
+                .SqlQuery<int?>($@"
+                    SELECT MAX(display_order) AS Value
+                    FROM dbo.QUESTION_ATTACHMENT
+                    WHERE question_version_id = {questionVersionId}")
+                .ToListAsync();
+            order = (highest[0] ?? 0) + 1;
+        }
         if (order < 1)
         {
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "displayOrder must be 1 or more.");
@@ -903,9 +998,16 @@ public class PaperWorkspaceService
         VersionContext context = await LoadSetterContextAsync(actor, versionId, request.ExpectedRowVersion);
         int questionVersionId = await RequireLiveItemAsync(versionId, paperItemId);
 
-        List<int> current = await _db.QuestionAttachments.AsNoTracking()
-            .Where(a => a.QuestionVersionId == questionVersionId)
-            .Select(a => a.AttachmentId)
+        // ORIGINAL LINQ (kept for reference)
+        // List<int> current = await _db.QuestionAttachments.AsNoTracking()
+        //     .Where(a => a.QuestionVersionId == questionVersionId)
+        //     .Select(a => a.AttachmentId)
+        //     .ToListAsync();
+        List<int> current = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT attachment_id AS Value
+                FROM dbo.QUESTION_ATTACHMENT
+                WHERE question_version_id = {questionVersionId}")
             .ToListAsync();
         if (request.AttachmentIds.Count != request.AttachmentIds.Distinct().Count() || !current.OrderBy(i => i).SequenceEqual(request.AttachmentIds.OrderBy(i => i)))
         {
@@ -913,7 +1015,18 @@ public class PaperWorkspaceService
         }
 
         // ! Images of a question already in a frozen version are history; save a new question revision first
-        bool usedByFrozen = await _db.PaperItems.AsNoTracking().AnyAsync(i => i.QuestionVersionId == questionVersionId && i.PaperVersion.FrozenAt != null);
+        // ORIGINAL LINQ (kept for reference)
+        // bool usedByFrozen = await _db.PaperItems.AsNoTracking().AnyAsync(i => i.QuestionVersionId == questionVersionId && i.PaperVersion.FrozenAt != null);
+        List<bool> frozenRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1
+                    FROM dbo.PAPER_ITEM AS i
+                    INNER JOIN dbo.PAPER_VERSION AS v ON v.paper_version_id = i.paper_version_id
+                    WHERE i.question_version_id = {questionVersionId} AND v.frozen_at IS NOT NULL
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool usedByFrozen = frozenRows[0];
         if (usedByFrozen)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "This question belongs to a frozen version. Save a new revision of it before reordering its images.");
@@ -942,15 +1055,35 @@ public class PaperWorkspaceService
             throw;
         }
 
-        byte[] rowVersion = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == versionId).Select(v => v.RowVersion).FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // byte[] rowVersion = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == versionId).Select(v => v.RowVersion).FirstAsync();
+        List<VersionTokenRow> tokenRows = await _db.Database
+            .SqlQuery<VersionTokenRow>($@"
+                SELECT TOP (1) row_version AS RowVersion, frozen_at AS FrozenAt
+                FROM dbo.PAPER_VERSION
+                WHERE paper_version_id = {versionId}")
+            .ToListAsync();
+        byte[] rowVersion = tokenRows.First().RowVersion;
         return new DraftChangeResponse { PaperVersionId = versionId, RowVersion = Convert.ToBase64String(rowVersion), PaperItemId = paperItemId };
     }
 
     public async Task<DraftChangeResponse> RemoveAttachmentAsync(ActorContext actor, int versionId, int attachmentId, string expectedRowVersion)
     {
         VersionContext context = await LoadSetterContextAsync(actor, versionId, expectedRowVersion);
-        bool inDraft = await _db.QuestionAttachments.AsNoTracking()
-            .AnyAsync(a => a.AttachmentId == attachmentId && _db.PaperItems.Any(i => i.PaperVersionId == versionId && i.QuestionVersionId == a.QuestionVersionId));
+        // ORIGINAL LINQ (kept for reference)
+        // bool inDraft = await _db.QuestionAttachments.AsNoTracking()
+        //     .AnyAsync(a => a.AttachmentId == attachmentId && _db.PaperItems.Any(i => i.PaperVersionId == versionId && i.QuestionVersionId == a.QuestionVersionId));
+        List<bool> inDraftRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.QUESTION_ATTACHMENT AS a
+                    WHERE a.attachment_id = {attachmentId}
+                        AND EXISTS (
+                            SELECT 1 FROM dbo.PAPER_ITEM AS i
+                            WHERE i.paper_version_id = {versionId} AND i.question_version_id = a.question_version_id)
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool inDraft = inDraftRows[0];
         if (!inDraft)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Image not found in this draft.");
@@ -1227,10 +1360,18 @@ public class PaperWorkspaceService
 
     private async Task<int> RequireLiveItemAsync(int versionId, int paperItemId)
     {
-        var item = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
-            .Select(i => new { i.Placement, i.QuestionVersionId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var item = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId)
+        //     .Select(i => new { i.Placement, i.QuestionVersionId })
+        //     .FirstOrDefaultAsync();
+        List<LiveItemRow> itemRows = await _db.Database
+            .SqlQuery<LiveItemRow>($@"
+                SELECT TOP (1) placement AS Placement, question_version_id AS QuestionVersionId
+                FROM dbo.PAPER_ITEM
+                WHERE paper_item_id = {paperItemId} AND paper_version_id = {versionId}")
+            .ToListAsync();
+        LiveItemRow? item = itemRows.Count > 0 ? itemRows[0] : null;
         if (item == null || item.Placement == Placements.Trash)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found in this draft.");
@@ -1293,10 +1434,18 @@ public class PaperWorkspaceService
 
     private async Task ThrowIfStaleAsync(int versionId, string expectedRowVersion)
     {
-        var current = await _db.PaperVersions.AsNoTracking()
-            .Where(v => v.PaperVersionId == versionId)
-            .Select(v => new { v.RowVersion, v.FrozenAt })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var current = await _db.PaperVersions.AsNoTracking()
+        //     .Where(v => v.PaperVersionId == versionId)
+        //     .Select(v => new { v.RowVersion, v.FrozenAt })
+        //     .FirstOrDefaultAsync();
+        List<VersionTokenRow> currentRows = await _db.Database
+            .SqlQuery<VersionTokenRow>($@"
+                SELECT TOP (1) row_version AS RowVersion, frozen_at AS FrozenAt
+                FROM dbo.PAPER_VERSION
+                WHERE paper_version_id = {versionId}")
+            .ToListAsync();
+        VersionTokenRow? current = currentRows.Count > 0 ? currentRows[0] : null;
         if (current != null && current.FrozenAt != null)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "This version is frozen. Start a new revision to make changes.");
