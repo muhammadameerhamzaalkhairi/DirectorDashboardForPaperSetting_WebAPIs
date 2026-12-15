@@ -116,8 +116,17 @@ public class DelegationService
         }
 
         // ! Only active faculty (TEACHER or HOD) can act as Director
-        bool isFaculty = await _db.VwActiveUserRoles.AsNoTracking()
-            .AnyAsync(role => role.UserId == request.DelegateUserId && (role.RoleCode == "TEACHER" || role.RoleCode == "HOD"));
+        // ORIGINAL LINQ (kept for reference)
+        // bool isFaculty = await _db.VwActiveUserRoles.AsNoTracking()
+        //     .AnyAsync(role => role.UserId == request.DelegateUserId && (role.RoleCode == "TEACHER" || role.RoleCode == "HOD"));
+        List<bool> facultyRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.vw_ActiveUserRole
+                    WHERE user_id = {request.DelegateUserId} AND role_code IN (N'TEACHER', N'HOD')
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool isFaculty = facultyRows[0];
         if (!isFaculty)
         {
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Acting Director authority can only be given to active faculty (TEACHER or HOD).");
@@ -138,7 +147,16 @@ public class DelegationService
 
     public async Task RevokeAsync(int actorId, int delegationId)
     {
-        bool isOpen = await _db.DirectorDelegations.AsNoTracking().AnyAsync(d => d.DelegationId == delegationId && d.RevokedAt == null);
+        // ORIGINAL LINQ (kept for reference)
+        // bool isOpen = await _db.DirectorDelegations.AsNoTracking().AnyAsync(d => d.DelegationId == delegationId && d.RevokedAt == null);
+        List<bool> openRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.DIRECTOR_DELEGATION
+                    WHERE delegation_id = {delegationId} AND revoked_at IS NULL
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool isOpen = openRows[0];
         if (!isOpen)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Delegation not found or already revoked.");
