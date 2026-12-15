@@ -117,7 +117,15 @@ public class PlanningService
         VwCourseExam exam = await GetExamForTeacherAsync(actor, examId);
         string code = request.CloCode.Trim();
 
-        bool codeUsed = await _db.Clos.AsNoTracking().AnyAsync(c => c.OutlineId == exam.OutlineId && c.CloCode == code);
+        // ORIGINAL LINQ (kept for reference)
+        // bool codeUsed = await _db.Clos.AsNoTracking().AnyAsync(c => c.OutlineId == exam.OutlineId && c.CloCode == code);
+        List<bool> codeRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.CLO WHERE outline_id = {exam.OutlineId} AND clo_code = {code}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool codeUsed = codeRows[0];
         if (codeUsed)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, $"{exam.CourseCode} already has {code}. Use another code.");
@@ -136,7 +144,12 @@ public class PlanningService
     // * Reword a CLO; wording an HOD has confirmed for an exam is frozen
     public async Task UpdateCloAsync(ActorContext actor, int cloId, CloRequest request)
     {
-        var clo = await _db.Clos.AsNoTracking().Where(c => c.CloId == cloId).Select(c => new { c.OutlineId }).FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var clo = await _db.Clos.AsNoTracking().Where(c => c.CloId == cloId).Select(c => new { c.OutlineId }).FirstOrDefaultAsync();
+        List<CloOutlineRow> cloRows = await _db.Database
+            .SqlQuery<CloOutlineRow>($@"SELECT TOP (1) outline_id AS OutlineId FROM dbo.CLO WHERE clo_id = {cloId}")
+            .ToListAsync();
+        CloOutlineRow? clo = cloRows.Count > 0 ? cloRows[0] : null;
         if (clo == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "CLO not found.");
@@ -144,14 +157,33 @@ public class PlanningService
 
         // ! Only a current teacher of a course using this outline
         int teacherId = actor.UserId;
-        bool teaches = await _db.VwCourseExams.AsNoTracking()
-            .AnyAsync(e => e.OutlineId == clo.OutlineId && _db.VwRequiredCoverages.Any(r => r.CourseExamId == e.CourseExamId && r.TeacherUserId == teacherId));
+        // ORIGINAL LINQ (kept for reference)
+        // bool teaches = await _db.VwCourseExams.AsNoTracking()
+        //     .AnyAsync(e => e.OutlineId == clo.OutlineId && _db.VwRequiredCoverages.Any(r => r.CourseExamId == e.CourseExamId && r.TeacherUserId == teacherId));
+        List<bool> teachesRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.vw_CourseExam AS e
+                    WHERE e.outline_id = {clo.OutlineId}
+                        AND EXISTS (SELECT 1 FROM dbo.vw_RequiredCoverage AS r
+                            WHERE r.course_exam_id = e.course_exam_id AND r.teacher_user_id = {teacherId})
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool teaches = teachesRows[0];
         if (!teaches)
         {
             throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "Only a teacher of this course can change its CLOs.");
         }
 
-        bool confirmed = await _db.ExamClos.AsNoTracking().AnyAsync(e => e.CloId == cloId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool confirmed = await _db.ExamClos.AsNoTracking().AnyAsync(e => e.CloId == cloId);
+        List<bool> confirmedRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.EXAM_CLO WHERE clo_id = {cloId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool confirmed = confirmedRows[0];
         if (confirmed)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "This CLO has been confirmed for an exam, so its wording is frozen. Define a new CLO instead.");
@@ -192,10 +224,18 @@ public class PlanningService
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Choose a setter from the teachers of this course.");
         }
 
-        string? paperStatus = await _db.Papers.AsNoTracking()
-            .Where(p => p.CourseExamId == examId && p.DeletedAt == null)
-            .Select(p => p.WorkflowStatus)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // string? paperStatus = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.CourseExamId == examId && p.DeletedAt == null)
+        //     .Select(p => p.WorkflowStatus)
+        //     .FirstOrDefaultAsync();
+        List<string> statusRows = await _db.Database
+            .SqlQuery<string>($@"
+                SELECT TOP (1) workflow_status AS Value
+                FROM dbo.PAPER
+                WHERE course_exam_id = {examId} AND deleted_at IS NULL")
+            .ToListAsync();
+        string? paperStatus = statusRows.Count > 0 ? statusRows[0] : null;
         if (paperStatus != null && LockedPaperStates.Contains(paperStatus))
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, $"The paper is {paperStatus.ToLowerInvariant().Replace('_', ' ')}, so its setter can no longer be changed.");
@@ -218,7 +258,18 @@ public class PlanningService
         RefuseIfScopeLocked(exam);
 
         List<int> ids = request.CloIds.Distinct().ToList();
-        int matching = await _db.Clos.AsNoTracking().CountAsync(c => c.OutlineId == exam.OutlineId && ids.Contains(c.CloId));
+        // ORIGINAL LINQ (kept for reference)
+        // int matching = await _db.Clos.AsNoTracking().CountAsync(c => c.OutlineId == exam.OutlineId && ids.Contains(c.CloId));
+        // ? The ids go as one JSON parameter; OPENJSON turns it back into rows
+        string idsJson = JsonSerializer.Serialize(ids);
+        List<int> matchingRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT COUNT(*) AS Value
+                FROM dbo.CLO
+                WHERE outline_id = {exam.OutlineId}
+                    AND clo_id IN (SELECT CAST(value AS int) FROM OPENJSON({idsJson}))")
+            .ToListAsync();
+        int matching = matchingRows[0];
         if (matching != ids.Count)
         {
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, $"Choose CLOs from the {exam.CourseCode} outline only.");
@@ -236,10 +287,24 @@ public class PlanningService
     // * Plan an exam the workbook did not configure, usually the Final
     public async Task<CourseExamSummaryResponse> ConfigureCourseExamAsync(ActorContext actor, int offeringId, ConfigureCourseExamRequest request)
     {
-        var offering = await _db.CourseOfferings.AsNoTracking()
-            .Where(o => o.OfferingId == offeringId)
-            .Select(o => new { o.LeadDepartmentId, o.SessionId, o.Session.SessionName, o.Course.CourseCode })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var offering = await _db.CourseOfferings.AsNoTracking()
+        //     .Where(o => o.OfferingId == offeringId)
+        //     .Select(o => new { o.LeadDepartmentId, o.SessionId, o.Session.SessionName, o.Course.CourseCode })
+        //     .FirstOrDefaultAsync();
+        List<PlannedOfferingRow> offeringRows = await _db.Database
+            .SqlQuery<PlannedOfferingRow>($@"
+                SELECT TOP (1)
+                    o.lead_department_id AS LeadDepartmentId,
+                    o.session_id AS SessionId,
+                    s.session_name AS SessionName,
+                    c.course_code AS CourseCode
+                FROM dbo.COURSE_OFFERING AS o
+                INNER JOIN dbo.ACADEMIC_SESSION AS s ON s.session_id = o.session_id
+                INNER JOIN dbo.COURSE AS c ON c.course_id = o.course_id
+                WHERE o.offering_id = {offeringId}")
+            .ToListAsync();
+        PlannedOfferingRow? offering = offeringRows.Count > 0 ? offeringRows[0] : null;
         if (offering == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Course offering not found.");
@@ -247,17 +312,33 @@ public class PlanningService
 
         RequireHodDepartment(actor, offering.LeadDepartmentId);
 
-        int? cycleId = await _db.ExamCycles.AsNoTracking()
-            .Where(c => c.SessionId == offering.SessionId && c.ExamType == request.ExamType)
-            .Select(c => (int?)c.ExamCycleId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? cycleId = await _db.ExamCycles.AsNoTracking()
+        //     .Where(c => c.SessionId == offering.SessionId && c.ExamType == request.ExamType)
+        //     .Select(c => (int?)c.ExamCycleId)
+        //     .FirstOrDefaultAsync();
+        List<int> cycleIds = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) exam_cycle_id AS Value
+                FROM dbo.EXAM_CYCLE
+                WHERE session_id = {offering.SessionId} AND exam_type = {request.ExamType}")
+            .ToListAsync();
+        int? cycleId = cycleIds.Count > 0 ? cycleIds[0] : null;
         if (cycleId == null)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict,
                 $"{offering.SessionName} has no {request.ExamType} exam cycle yet. Ask Data Cell to add it, then plan this exam.");
         }
 
-        bool exists = await _db.CourseExams.AsNoTracking().AnyAsync(e => e.OfferingId == offeringId && e.ExamCycleId == cycleId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool exists = await _db.CourseExams.AsNoTracking().AnyAsync(e => e.OfferingId == offeringId && e.ExamCycleId == cycleId);
+        List<bool> existsRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.COURSE_EXAM WHERE offering_id = {offeringId} AND exam_cycle_id = {cycleId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool exists = existsRows[0];
         if (exists)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, $"{offering.CourseCode} already has a {request.ExamType} exam in {offering.SessionName}.");
@@ -271,7 +352,19 @@ public class PlanningService
             new SqlParameter("@Duration", SqlDbType.Int) { Value = request.DurationMinutes });
 
         _logger.LogInformation("HOD {UserId} configured {ExamType} course exam {ExamId} for offering {OfferingId}", actor.UserId, request.ExamType, examId, offeringId);
-        VwCourseExam exam = await _db.VwCourseExams.AsNoTracking().FirstAsync(e => e.CourseExamId == examId);
+        // ORIGINAL LINQ (kept for reference)
+        // VwCourseExam exam = await _db.VwCourseExams.AsNoTracking().FirstAsync(e => e.CourseExamId == examId);
+        List<VwCourseExam> newExamRows = await _db.VwCourseExams
+            .FromSqlInterpolated($@"
+                SELECT TOP (1)
+                    course_exam_id, offering_id, course_id, course_code, course_title,
+                    session_id, session_name, exam_cycle_id, exam_type, lead_department_id,
+                    outline_id, required_marks, duration_minutes, scope_locked_at
+                FROM dbo.vw_CourseExam
+                WHERE course_exam_id = {examId}")
+            .AsNoTracking()
+            .ToListAsync();
+        VwCourseExam exam = newExamRows.First();
         return (await BuildSummariesAsync(new List<VwCourseExam> { exam }))[0];
     }
 
@@ -281,16 +374,32 @@ public class PlanningService
     public async Task<ExamCycleResponse> AddExamCycleAsync(ActorContext actor, AddExamCycleRequest request)
     {
         string sessionName = request.SessionName.Trim();
-        var session = await _db.AcademicSessions.AsNoTracking()
-            .Where(s => s.SessionName == sessionName)
-            .Select(s => new { s.SessionId, s.SessionName })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var session = await _db.AcademicSessions.AsNoTracking()
+        //     .Where(s => s.SessionName == sessionName)
+        //     .Select(s => new { s.SessionId, s.SessionName })
+        //     .FirstOrDefaultAsync();
+        List<NamedSessionRow> sessionRows = await _db.Database
+            .SqlQuery<NamedSessionRow>($@"
+                SELECT TOP (1) session_id AS SessionId, session_name AS SessionName
+                FROM dbo.ACADEMIC_SESSION
+                WHERE session_name = {sessionName}")
+            .ToListAsync();
+        NamedSessionRow? session = sessionRows.Count > 0 ? sessionRows[0] : null;
         if (session == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, $"Session '{sessionName}' does not exist.");
         }
 
-        bool exists = await _db.ExamCycles.AsNoTracking().AnyAsync(c => c.SessionId == session.SessionId && c.ExamType == request.ExamType);
+        // ORIGINAL LINQ (kept for reference)
+        // bool exists = await _db.ExamCycles.AsNoTracking().AnyAsync(c => c.SessionId == session.SessionId && c.ExamType == request.ExamType);
+        List<bool> existsRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.EXAM_CYCLE WHERE session_id = {session.SessionId} AND exam_type = {request.ExamType}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool exists = existsRows[0];
         if (exists)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, $"{session.SessionName} already has a {request.ExamType} exam cycle.");
@@ -709,5 +818,31 @@ public class PlanningService
         public int CourseExamId { get; set; }
 
         public int Count { get; set; }
+    }
+
+    // * The outline a CLO belongs to
+    private class CloOutlineRow
+    {
+        public int OutlineId { get; set; }
+    }
+
+    // * The offering an exam is being planned for
+    private class PlannedOfferingRow
+    {
+        public int LeadDepartmentId { get; set; }
+
+        public int SessionId { get; set; }
+
+        public string SessionName { get; set; } = null!;
+
+        public string CourseCode { get; set; } = null!;
+    }
+
+    // * A session found by its name
+    private class NamedSessionRow
+    {
+        public int SessionId { get; set; }
+
+        public string SessionName { get; set; } = null!;
     }
 }
