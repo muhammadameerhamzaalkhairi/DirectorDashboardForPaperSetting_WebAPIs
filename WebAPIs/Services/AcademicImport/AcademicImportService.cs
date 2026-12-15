@@ -399,24 +399,45 @@ public class AcademicImportService
         Dictionary<string, string[]> errors = new Dictionary<string, string[]>();
 
         // ? Latest FAILED batch for this file
-        int? batchId = await _db.ImportBatches.AsNoTracking()
-            .Where(batch => batch.FileAssetId == fileAssetId && batch.ImportStatus == "FAILED")
-            .OrderByDescending(batch => batch.ImportBatchId)
-            .Select(batch => (int?)batch.ImportBatchId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // int? batchId = await _db.ImportBatches.AsNoTracking()
+        //     .Where(batch => batch.FileAssetId == fileAssetId && batch.ImportStatus == "FAILED")
+        //     .OrderByDescending(batch => batch.ImportBatchId)
+        //     .Select(batch => (int?)batch.ImportBatchId)
+        //     .FirstOrDefaultAsync();
+        List<int> batchRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) import_batch_id AS Value
+                FROM dbo.IMPORT_BATCH
+                WHERE file_asset_id = {fileAssetId} AND import_status = N'FAILED'
+                ORDER BY import_batch_id DESC")
+            .ToListAsync();
+        int? batchId = batchRows.Count > 0 ? batchRows[0] : null;
         if (batchId == null)
         {
             return errors;
         }
 
-        var rows = await _db.ImportErrors.AsNoTracking()
-            .Where(error => error.ImportBatchId == batchId.Value)
-            .OrderBy(error => error.ImportErrorId)
-            .Take(MaxReturnedErrors)
-            .Select(error => new { error.SheetName, error.RowNumber, error.ColumnName, error.ErrorMessage })
+        // ORIGINAL LINQ (kept for reference)
+        // var rows = await _db.ImportErrors.AsNoTracking()
+        //     .Where(error => error.ImportBatchId == batchId.Value)
+        //     .OrderBy(error => error.ImportErrorId)
+        //     .Take(MaxReturnedErrors)
+        //     .Select(error => new { error.SheetName, error.RowNumber, error.ColumnName, error.ErrorMessage })
+        //     .ToListAsync();
+        List<RecordedErrorRow> rows = await _db.Database
+            .SqlQuery<RecordedErrorRow>($@"
+                SELECT TOP ({MaxReturnedErrors})
+                    sheet_name AS SheetName,
+                    row_number AS RowNumber,
+                    column_name AS ColumnName,
+                    error_message AS ErrorMessage
+                FROM dbo.IMPORT_ERROR
+                WHERE import_batch_id = {batchId.Value}
+                ORDER BY import_error_id")
             .ToListAsync();
 
-        foreach (var row in rows)
+        foreach (RecordedErrorRow row in rows)
         {
             // ? The procedure numbers rows as entries (1 = first data row)
             string key = $"{row.SheetName} entry {row.RowNumber}";
@@ -480,16 +501,27 @@ public class AcademicImportService
         }
 
         // ? Active grants as staff number + role + department code (vw_ActiveUserRole)
-        var activeGrants = await (
-            from grant in _db.VwActiveUserRoles.AsNoTracking()
-            join user in _db.AppUsers.AsNoTracking() on grant.UserId equals user.UserId
-            join department in _db.Departments.AsNoTracking() on grant.DepartmentId equals (int?)department.DepartmentId into departments
-            from department in departments.DefaultIfEmpty()
-            select new { user.StaffNumber, grant.RoleCode, DepartmentCode = department == null ? "" : department.DepartmentCode }
-        ).ToListAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var activeGrants = await (
+        //     from grant in _db.VwActiveUserRoles.AsNoTracking()
+        //     join user in _db.AppUsers.AsNoTracking() on grant.UserId equals user.UserId
+        //     join department in _db.Departments.AsNoTracking() on grant.DepartmentId equals (int?)department.DepartmentId into departments
+        //     from department in departments.DefaultIfEmpty()
+        //     select new { user.StaffNumber, grant.RoleCode, DepartmentCode = department == null ? "" : department.DepartmentCode }
+        // ).ToListAsync();
+        List<ActiveGrantRow> activeGrants = await _db.Database
+            .SqlQuery<ActiveGrantRow>($@"
+                SELECT
+                    u.staff_number AS StaffNumber,
+                    r.role_code AS RoleCode,
+                    ISNULL(d.department_code, N'') AS DepartmentCode
+                FROM dbo.vw_ActiveUserRole AS r
+                INNER JOIN dbo.APP_USER AS u ON u.user_id = r.user_id
+                LEFT JOIN dbo.DEPARTMENT AS d ON d.department_id = r.department_id")
+            .ToListAsync();
 
         HashSet<string> granted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var grant in activeGrants)
+        foreach (ActiveGrantRow grant in activeGrants)
         {
             granted.Add(ExistingAcademicData.Key(grant.StaffNumber, grant.RoleCode, grant.DepartmentCode));
         }
@@ -575,5 +607,27 @@ public class AcademicImportService
     private static ApiException PreviewNotFound()
     {
         return new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Preview not found. It may have expired; upload the workbook again.");
+    }
+
+    // * One problem the publish procedure recorded
+    private class RecordedErrorRow
+    {
+        public string SheetName { get; set; } = null!;
+
+        public int RowNumber { get; set; }
+
+        public string? ColumnName { get; set; }
+
+        public string ErrorMessage { get; set; } = null!;
+    }
+
+    // * A role an account already holds
+    private class ActiveGrantRow
+    {
+        public string StaffNumber { get; set; } = null!;
+
+        public string RoleCode { get; set; } = null!;
+
+        public string DepartmentCode { get; set; } = null!;
     }
 }
