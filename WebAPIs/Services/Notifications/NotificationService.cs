@@ -91,7 +91,16 @@ public class NotificationService
     // * Mark one of the user's own notifications as read (dbo.usp_MarkNotificationRead)
     public async Task MarkReadAsync(ActorContext actor, int notificationId)
     {
-        bool owned = await _db.Notifications.AsNoTracking().AnyAsync(n => n.NotificationId == notificationId && n.RecipientUserId == actor.UserId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool owned = await _db.Notifications.AsNoTracking().AnyAsync(n => n.NotificationId == notificationId && n.RecipientUserId == actor.UserId);
+        List<bool> ownedRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.NOTIFICATION
+                    WHERE notification_id = {notificationId} AND recipient_user_id = {actor.UserId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool owned = ownedRows[0];
         if (!owned)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Notification not found.");
@@ -105,18 +114,37 @@ public class NotificationService
     public async Task<int> MarkAllReadAsync(ActorContext actor)
     {
         // ? Only this user's unread rows
-        return await _db.Notifications
-            .Where(n => n.RecipientUserId == actor.UserId && n.ReadAt == null)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.ReadAt, DateTime.UtcNow));
+        // ORIGINAL LINQ (kept for reference)
+        // return await _db.Notifications
+        //     .Where(n => n.RecipientUserId == actor.UserId && n.ReadAt == null)
+        //     .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.ReadAt, DateTime.UtcNow));
+        // * Returns the number of rows changed; read_at is datetime2(0), so SQL Server rounds the time to the second
+        DateTime readAtUtc = DateTime.UtcNow;
+        return await _db.Database.ExecuteSqlInterpolatedAsync($@"
+            UPDATE dbo.NOTIFICATION
+            SET read_at = {readAtUtc}
+            WHERE recipient_user_id = {actor.UserId} AND read_at IS NULL");
     }
 
     // * Director (or Acting Director) reminds the setter of one pending paper (dbo.usp_RemindPaperSetter)
     public async Task RemindSetterAsync(ActorContext actor, int paperId)
     {
         int? delegationId = await _directorAuthority.RequireAsync(actor);
-        bool pending = await _db.PaperAssignments.AsNoTracking()
-            .AnyAsync(a => a.PaperId == paperId && a.EndedAt == null && a.Paper.DeletedAt == null
-                && (a.Paper.WorkflowStatus == "ASSIGNED" || a.Paper.WorkflowStatus == "DRAFT" || a.Paper.WorkflowStatus == "CHANGES_REQUESTED"));
+        // ORIGINAL LINQ (kept for reference)
+        // bool pending = await _db.PaperAssignments.AsNoTracking()
+        //     .AnyAsync(a => a.PaperId == paperId && a.EndedAt == null && a.Paper.DeletedAt == null
+        //         && (a.Paper.WorkflowStatus == "ASSIGNED" || a.Paper.WorkflowStatus == "DRAFT" || a.Paper.WorkflowStatus == "CHANGES_REQUESTED"));
+        List<bool> pendingRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1
+                    FROM dbo.PAPER_ASSIGNMENT AS a
+                    INNER JOIN dbo.PAPER AS p ON p.paper_id = a.paper_id
+                    WHERE a.paper_id = {paperId} AND a.ended_at IS NULL AND p.deleted_at IS NULL
+                        AND p.workflow_status IN (N'ASSIGNED', N'DRAFT', N'CHANGES_REQUESTED')
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool pending = pendingRows[0];
         if (!pending)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "This paper has no pending setter to remind.");
