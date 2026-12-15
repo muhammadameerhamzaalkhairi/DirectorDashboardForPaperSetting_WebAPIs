@@ -198,10 +198,15 @@ public class DatesheetService
             DatesheetConfirmResponse result = new DatesheetConfirmResponse();
             result.PreviewId = preview.PreviewId;
             result.DatesheetId = preview.DraftDatesheetId.Value;
-            result.RevisionNumber = await _db.Datesheets.AsNoTracking()
-                .Where(datesheet => datesheet.DatesheetId == result.DatesheetId)
-                .Select(datesheet => datesheet.RevisionNumber)
-                .FirstAsync();
+            // ORIGINAL LINQ (kept for reference)
+            // result.RevisionNumber = await _db.Datesheets.AsNoTracking()
+            //     .Where(datesheet => datesheet.DatesheetId == result.DatesheetId)
+            //     .Select(datesheet => datesheet.RevisionNumber)
+            //     .FirstAsync();
+            List<int> revisionRows = await _db.Database
+                .SqlQuery<int>($@"SELECT TOP (1) revision_number AS Value FROM dbo.DATESHEET WHERE datesheet_id = {result.DatesheetId}")
+                .ToListAsync();
+            result.RevisionNumber = revisionRows.First();
             result.ExamCycleId = examCycleId;
             result.ExamCycleCreated = preview.ExamCycleCreated;
             result.ConfirmedAtUtc = DateTime.UtcNow;
@@ -269,10 +274,18 @@ public class DatesheetService
             return;
         }
 
-        var session = await _db.AcademicSessions.AsNoTracking()
-            .Where(s => s.SessionName == read.SessionName)
-            .Select(s => new { s.SessionId, s.StartsOn, s.EndsOn })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var session = await _db.AcademicSessions.AsNoTracking()
+        //     .Where(s => s.SessionName == read.SessionName)
+        //     .Select(s => new { s.SessionId, s.StartsOn, s.EndsOn })
+        //     .FirstOrDefaultAsync();
+        List<DatesheetSessionRow> sessionRows = await _db.Database
+            .SqlQuery<DatesheetSessionRow>($@"
+                SELECT TOP (1) session_id AS SessionId, starts_on AS StartsOn, ends_on AS EndsOn
+                FROM dbo.ACADEMIC_SESSION
+                WHERE session_name = {read.SessionName}")
+            .ToListAsync();
+        DatesheetSessionRow? session = sessionRows.Count > 0 ? sessionRows[0] : null;
         if (session == null)
         {
             response.Errors.Add($"Session '{read.SessionName}' does not exist. Publish the academic workbook for this session first.");
@@ -288,10 +301,18 @@ public class DatesheetService
         }
 
         string examType = read.ExamType;
-        response.ExamCycleId = await _db.ExamCycles.AsNoTracking()
-            .Where(cycle => cycle.SessionId == session.SessionId && cycle.ExamType == examType)
-            .Select(cycle => (int?)cycle.ExamCycleId)
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // response.ExamCycleId = await _db.ExamCycles.AsNoTracking()
+        //     .Where(cycle => cycle.SessionId == session.SessionId && cycle.ExamType == examType)
+        //     .Select(cycle => (int?)cycle.ExamCycleId)
+        //     .FirstOrDefaultAsync();
+        List<int> cycleRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT TOP (1) exam_cycle_id AS Value
+                FROM dbo.EXAM_CYCLE
+                WHERE session_id = {session.SessionId} AND exam_type = {examType}")
+            .ToListAsync();
+        response.ExamCycleId = cycleRows.Count > 0 ? cycleRows[0] : null;
         if (response.ExamCycleId == null)
         {
             response.Warnings.Add($"{read.SessionName} has no {examType} exam cycle yet. Confirm & Set Current will create it.");
@@ -327,5 +348,15 @@ public class DatesheetService
         repeat.CurrentExam = first.CurrentExam;
         repeat.AlreadyConfirmed = true;
         return repeat;
+    }
+
+    // * The session named in the datesheet heading
+    private class DatesheetSessionRow
+    {
+        public int SessionId { get; set; }
+
+        public DateOnly StartsOn { get; set; }
+
+        public DateOnly EndsOn { get; set; }
     }
 }
