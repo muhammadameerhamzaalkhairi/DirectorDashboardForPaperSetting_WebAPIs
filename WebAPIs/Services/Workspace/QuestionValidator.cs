@@ -35,9 +35,16 @@ public class QuestionValidator
             }
         }
 
-        HashSet<int> commonTopics = (await _db.ExamCommonTopics.AsNoTracking()
-            .Where(t => t.CourseExamId == courseExamId)
-            .Select(t => t.TopicId)
+        // ORIGINAL LINQ (kept for reference)
+        // HashSet<int> commonTopics = (await _db.ExamCommonTopics.AsNoTracking()
+        //     .Where(t => t.CourseExamId == courseExamId)
+        //     .Select(t => t.TopicId)
+        //     .ToListAsync()).ToHashSet();
+        HashSet<int> commonTopics = (await _db.Database
+            .SqlQuery<int>($@"
+                SELECT topic_id AS Value
+                FROM dbo.EXAM_COMMON_TOPIC
+                WHERE course_exam_id = {courseExamId}")
             .ToListAsync()).ToHashSet();
 
         foreach (QuestionPartRequest part in partList)
@@ -89,9 +96,16 @@ public class QuestionValidator
             problems.Add("Add at least one ITEM part that carries marks.");
         }
 
-        HashSet<int> examClos = (await _db.ExamClos.AsNoTracking()
-            .Where(e => e.CourseExamId == courseExamId)
-            .Select(e => e.ExamCloId)
+        // ORIGINAL LINQ (kept for reference)
+        // HashSet<int> examClos = (await _db.ExamClos.AsNoTracking()
+        //     .Where(e => e.CourseExamId == courseExamId)
+        //     .Select(e => e.ExamCloId)
+        //     .ToListAsync()).ToHashSet();
+        HashSet<int> examClos = (await _db.Database
+            .SqlQuery<int>($@"
+                SELECT exam_clo_id AS Value
+                FROM dbo.EXAM_CLO
+                WHERE course_exam_id = {courseExamId}")
             .ToListAsync()).ToHashSet();
         HashSet<string> seenMappings = new HashSet<string>();
         foreach (CloMappingRequest mapping in mappingList)
