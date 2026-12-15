@@ -304,17 +304,33 @@ public class ReviewService
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "Edit the latest revision of this submission.");
         }
 
-        var item = await _db.PaperItems.AsNoTracking()
-            .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId && i.Placement != Placements.Trash)
-            .Select(i => new { i.Placement })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var item = await _db.PaperItems.AsNoTracking()
+        //     .Where(i => i.PaperItemId == paperItemId && i.PaperVersionId == versionId && i.Placement != Placements.Trash)
+        //     .Select(i => new { i.Placement })
+        //     .FirstOrDefaultAsync();
+        List<EditedPlacementRow> itemRows = await _db.Database
+            .SqlQuery<EditedPlacementRow>($@"
+                SELECT TOP (1) placement AS Placement
+                FROM dbo.PAPER_ITEM
+                WHERE paper_item_id = {paperItemId} AND paper_version_id = {versionId} AND placement <> N'TRASH'")
+            .ToListAsync();
+        EditedPlacementRow? item = itemRows.Count > 0 ? itemRows[0] : null;
         if (item == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Question not found in this revision.");
         }
 
         // ! The reviewed revision's token: a stale reviewer screen must reload first
-        byte[] current = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == versionId).Select(v => v.RowVersion).FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // byte[] current = await _db.PaperVersions.AsNoTracking().Where(v => v.PaperVersionId == versionId).Select(v => v.RowVersion).FirstAsync();
+        List<ReviewedTokenRow> tokenRows = await _db.Database
+            .SqlQuery<ReviewedTokenRow>($@"
+                SELECT TOP (1) row_version AS RowVersion
+                FROM dbo.PAPER_VERSION
+                WHERE paper_version_id = {versionId}")
+            .ToListAsync();
+        byte[] current = tokenRows.First().RowVersion;
         if (!current.SequenceEqual(PaperWorkspaceService.RowVersionBytes(request.ExpectedRowVersion)))
         {
             Dictionary<string, string[]> details = new Dictionary<string, string[]> { ["currentRowVersion"] = new[] { Convert.ToBase64String(current) } };
@@ -527,10 +543,18 @@ public class ReviewService
     public async Task<CommentResponse> ResolveFeedbackAsync(ActorContext actor, int versionId, int commentId)
     {
         int? delegationId = await RequireReviewerAsync(actor, versionId);
-        var comment = await _db.Comments.AsNoTracking()
-            .Where(c => c.CommentId == commentId && c.PaperVersionId == versionId)
-            .Select(c => new { c.AuthorUserId, c.TargetType, c.ParentCommentId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var comment = await _db.Comments.AsNoTracking()
+        //     .Where(c => c.CommentId == commentId && c.PaperVersionId == versionId)
+        //     .Select(c => new { c.AuthorUserId, c.TargetType, c.ParentCommentId })
+        //     .FirstOrDefaultAsync();
+        List<FeedbackRow> feedbackRows = await _db.Database
+            .SqlQuery<FeedbackRow>($@"
+                SELECT TOP (1) author_user_id AS AuthorUserId, target_type AS TargetType, parent_comment_id AS ParentCommentId
+                FROM dbo.COMMENT
+                WHERE comment_id = {commentId} AND paper_version_id = {versionId}")
+            .ToListAsync();
+        FeedbackRow? comment = feedbackRows.Count > 0 ? feedbackRows[0] : null;
         if (comment == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Feedback not found on this revision.");
@@ -812,5 +836,27 @@ public class ReviewService
         public string ExamType { get; set; } = "";
         public DateTime SubmittedAt { get; set; }
         public string SubmittedBy { get; set; } = "";
+    }
+
+    // * Where the question the Director is editing sits
+    private class EditedPlacementRow
+    {
+        public string Placement { get; set; } = null!;
+    }
+
+    // * The token of the reviewed revision
+    private class ReviewedTokenRow
+    {
+        public byte[] RowVersion { get; set; } = null!;
+    }
+
+    // * The feedback being resolved
+    private class FeedbackRow
+    {
+        public int AuthorUserId { get; set; }
+
+        public string TargetType { get; set; } = null!;
+
+        public int? ParentCommentId { get; set; }
     }
 }
