@@ -139,7 +139,15 @@ public class RoleGrantService
 
         if (request.DepartmentId != null)
         {
-            bool departmentExists = await _db.Departments.AsNoTracking().AnyAsync(d => d.DepartmentId == request.DepartmentId);
+            // ORIGINAL LINQ (kept for reference)
+            // bool departmentExists = await _db.Departments.AsNoTracking().AnyAsync(d => d.DepartmentId == request.DepartmentId);
+            List<bool> departmentRows = await _db.Database
+                .SqlQuery<bool>($@"
+                    SELECT CAST(CASE WHEN EXISTS (
+                        SELECT 1 FROM dbo.DEPARTMENT WHERE department_id = {request.DepartmentId}
+                    ) THEN 1 ELSE 0 END AS bit) AS Value")
+                .ToListAsync();
+            bool departmentExists = departmentRows[0];
             if (!departmentExists)
             {
                 throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Unknown department.");
@@ -167,7 +175,15 @@ public class RoleGrantService
     // * End a role (history is kept); the procedure refuses the Director's own roles
     public async Task EndRoleAsync(int actorId, int userRoleId)
     {
-        bool isOpen = await _db.UserRoles.AsNoTracking().AnyAsync(role => role.UserRoleId == userRoleId && role.ValidUntil == null);
+        // ORIGINAL LINQ (kept for reference)
+        // bool isOpen = await _db.UserRoles.AsNoTracking().AnyAsync(role => role.UserRoleId == userRoleId && role.ValidUntil == null);
+        List<bool> openRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.USER_ROLE WHERE user_role_id = {userRoleId} AND valid_until IS NULL
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool isOpen = openRows[0];
         if (!isOpen)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Role grant not found or already ended.");
