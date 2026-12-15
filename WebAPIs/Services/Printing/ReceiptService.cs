@@ -116,10 +116,23 @@ public class ReceiptService
     // * Record the sealed packet once
     public async Task<ReceiptResponse> RecordAsync(ActorContext actor, RecordReceiptRequest request)
     {
-        var paper = await _db.Papers.AsNoTracking()
-            .Where(p => p.PaperId == request.PaperId && p.DeletedAt == null)
-            .Select(p => new { p.PaperId, p.WorkflowStatus, Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => (int?)a.SetterUserId).FirstOrDefault() })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var paper = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.PaperId == request.PaperId && p.DeletedAt == null)
+        //     .Select(p => new { p.PaperId, p.WorkflowStatus, Setter = _db.PaperAssignments.Where(a => a.PaperId == p.PaperId && a.EndedAt == null).Select(a => (int?)a.SetterUserId).FirstOrDefault() })
+        //     .FirstOrDefaultAsync();
+        List<ReceivingPaperRow> paperRows = await _db.Database
+            .SqlQuery<ReceivingPaperRow>($@"
+                SELECT TOP (1)
+                    p.paper_id AS PaperId,
+                    p.workflow_status AS WorkflowStatus,
+                    (SELECT TOP (1) a.setter_user_id
+                        FROM dbo.PAPER_ASSIGNMENT AS a
+                        WHERE a.paper_id = p.paper_id AND a.ended_at IS NULL) AS Setter
+                FROM dbo.PAPER AS p
+                WHERE p.paper_id = {request.PaperId} AND p.deleted_at IS NULL")
+            .ToListAsync();
+        ReceivingPaperRow? paper = paperRows.Count > 0 ? paperRows[0] : null;
         if (paper == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper not found.");
@@ -138,7 +151,15 @@ public class ReceiptService
         }
 
         int deliveredBy = request.DeliveredByUserId ?? paper.Setter ?? 0;
-        bool deliveredByActive = await _db.AppUsers.AsNoTracking().AnyAsync(u => u.UserId == deliveredBy && u.IsActive);
+        // ORIGINAL LINQ (kept for reference)
+        // bool deliveredByActive = await _db.AppUsers.AsNoTracking().AnyAsync(u => u.UserId == deliveredBy && u.IsActive);
+        List<bool> delivererRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.APP_USER WHERE user_id = {deliveredBy} AND is_active = 1
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool deliveredByActive = delivererRows[0];
         if (!deliveredByActive)
         {
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Choose the active staff member who delivered the sealed packet.");
@@ -200,5 +221,15 @@ public class ReceiptService
         public int? SetterUserId { get; set; }
 
         public string? SetterName { get; set; }
+    }
+
+    // * The paper a sealed packet is being recorded for
+    private class ReceivingPaperRow
+    {
+        public int PaperId { get; set; }
+
+        public string WorkflowStatus { get; set; } = null!;
+
+        public int? Setter { get; set; }
     }
 }
