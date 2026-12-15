@@ -107,7 +107,18 @@ public class CoverageService
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, "Each topic may appear only once.");
         }
 
-        int matching = await _db.Topics.AsNoTracking().CountAsync(t => t.OutlineId == exam.OutlineId && topicIds.Contains(t.TopicId));
+        // ORIGINAL LINQ (kept for reference)
+        // int matching = await _db.Topics.AsNoTracking().CountAsync(t => t.OutlineId == exam.OutlineId && topicIds.Contains(t.TopicId));
+        // ? The ids go as one JSON parameter; OPENJSON turns it back into rows
+        string topicIdsJson = JsonSerializer.Serialize(topicIds);
+        List<int> matchingRows = await _db.Database
+            .SqlQuery<int>($@"
+                SELECT COUNT(*) AS Value
+                FROM dbo.TOPIC
+                WHERE outline_id = {exam.OutlineId}
+                    AND topic_id IN (SELECT CAST(value AS int) FROM OPENJSON({topicIdsJson}))")
+            .ToListAsync();
+        int matching = matchingRows[0];
         if (matching != topicIds.Count)
         {
             throw new ApiException(StatusCodes.Status400BadRequest, ErrorCodes.ValidationFailed, $"Choose topics from the {exam.CourseCode} outline only.");
@@ -325,23 +336,48 @@ public class CoverageService
     // * The setter starts the first (or next) draft; refused with the reasons while coverage is incomplete
     public async Task<DraftStartedResponse> StartDraftingAsync(ActorContext actor, int paperId, StartDraftingRequest request)
     {
-        var paper = await _db.Papers.AsNoTracking()
-            .Where(p => p.PaperId == paperId && p.DeletedAt == null)
-            .Select(p => new { p.PaperId, p.CourseExamId })
-            .FirstOrDefaultAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // var paper = await _db.Papers.AsNoTracking()
+        //     .Where(p => p.PaperId == paperId && p.DeletedAt == null)
+        //     .Select(p => new { p.PaperId, p.CourseExamId })
+        //     .FirstOrDefaultAsync();
+        List<DraftPaperRow> draftPaperRows = await _db.Database
+            .SqlQuery<DraftPaperRow>($@"
+                SELECT TOP (1) paper_id AS PaperId, course_exam_id AS CourseExamId
+                FROM dbo.PAPER
+                WHERE paper_id = {paperId} AND deleted_at IS NULL")
+            .ToListAsync();
+        DraftPaperRow? paper = draftPaperRows.Count > 0 ? draftPaperRows[0] : null;
         if (paper == null)
         {
             throw new ApiException(StatusCodes.Status404NotFound, ErrorCodes.NotFound, "Paper not found.");
         }
 
         // ! Only the current setter drafts the paper
-        bool isSetter = await _db.PaperAssignments.AsNoTracking().AnyAsync(a => a.PaperId == paperId && a.EndedAt == null && a.SetterUserId == actor.UserId);
+        // ORIGINAL LINQ (kept for reference)
+        // bool isSetter = await _db.PaperAssignments.AsNoTracking().AnyAsync(a => a.PaperId == paperId && a.EndedAt == null && a.SetterUserId == actor.UserId);
+        List<bool> isSetterRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.PAPER_ASSIGNMENT
+                    WHERE paper_id = {paperId} AND ended_at IS NULL AND setter_user_id = {actor.UserId}
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool isSetter = isSetterRows[0];
         if (!isSetter)
         {
             throw new ApiException(StatusCodes.Status403Forbidden, ErrorCodes.Forbidden, "Only the assigned setter can start drafting this paper.");
         }
 
-        bool editableDraftExists = await _db.PaperVersions.AsNoTracking().AnyAsync(v => v.PaperId == paperId && v.FrozenAt == null);
+        // ORIGINAL LINQ (kept for reference)
+        // bool editableDraftExists = await _db.PaperVersions.AsNoTracking().AnyAsync(v => v.PaperId == paperId && v.FrozenAt == null);
+        List<bool> draftRows = await _db.Database
+            .SqlQuery<bool>($@"
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.PAPER_VERSION WHERE paper_id = {paperId} AND frozen_at IS NULL
+                ) THEN 1 ELSE 0 END AS bit) AS Value")
+            .ToListAsync();
+        bool editableDraftExists = draftRows[0];
         if (editableDraftExists)
         {
             throw new ApiException(StatusCodes.Status409Conflict, ErrorCodes.Conflict, "An editable draft already exists; open it instead.");
@@ -361,10 +397,22 @@ public class CoverageService
             new SqlParameter("@PaperId", SqlDbType.Int) { Value = paperId },
             new SqlParameter("@Reason", SqlDbType.NVarChar, 500) { Value = reason });
 
-        VwPaperVersionSummary version = await _db.VwPaperVersionSummaries.AsNoTracking()
-            .Where(v => v.PaperId == paperId)
-            .OrderByDescending(v => v.RevisionNumber)
-            .FirstAsync();
+        // ORIGINAL LINQ (kept for reference)
+        // VwPaperVersionSummary version = await _db.VwPaperVersionSummaries.AsNoTracking()
+        //     .Where(v => v.PaperId == paperId)
+        //     .OrderByDescending(v => v.RevisionNumber)
+        //     .FirstAsync();
+        List<VwPaperVersionSummary> versionRows = await _db.VwPaperVersionSummaries
+            .FromSqlInterpolated($@"
+                SELECT TOP (1)
+                    paper_version_id, paper_id, revision_number, frozen_at, required_marks_snapshot,
+                    duration_minutes_snapshot, row_version, main_question_count, added_marks
+                FROM dbo.vw_PaperVersionSummary
+                WHERE paper_id = {paperId}
+                ORDER BY revision_number DESC")
+            .AsNoTracking()
+            .ToListAsync();
+        VwPaperVersionSummary version = versionRows.First();
 
         VwCourseExam lockedExam = await FindExamAsync(paper.CourseExamId);
         DraftStartedResponse response = new DraftStartedResponse();
@@ -540,5 +588,13 @@ public class CoverageService
         public int PaperId { get; set; }
 
         public string WorkflowStatus { get; set; } = null!;
+    }
+
+    // * The paper a draft is being started for
+    private class DraftPaperRow
+    {
+        public int PaperId { get; set; }
+
+        public int CourseExamId { get; set; }
     }
 }
