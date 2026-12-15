@@ -72,17 +72,37 @@ public class NotificationDispatcher : BackgroundService
                 // ? Start after the newest existing row
                 if (lastDispatchedId < 0)
                 {
-                    lastDispatchedId = await db.Notifications.AsNoTracking().MaxAsync(n => (int?)n.NotificationId, stoppingToken) ?? 0;
+                    // ORIGINAL LINQ (kept for reference)
+                    // lastDispatchedId = await db.Notifications.AsNoTracking().MaxAsync(n => (int?)n.NotificationId, stoppingToken) ?? 0;
+                    List<int?> newestIds = await db.Database
+                        .SqlQuery<int?>($@"SELECT MAX(notification_id) AS Value FROM dbo.NOTIFICATION")
+                        .ToListAsync(stoppingToken);
+                    lastDispatchedId = newestIds[0] ?? 0;
                 }
 
-                var fresh = await db.Notifications.AsNoTracking()
-                    .Where(n => n.NotificationId > lastDispatchedId)
-                    .OrderBy(n => n.NotificationId)
-                    .Take(200)
-                    .Select(n => new { n.NotificationId, n.RecipientUserId, n.EventType, n.MessageText, n.PaperId, n.CreatedAt, n.ReadAt })
+                // ORIGINAL LINQ (kept for reference)
+                // var fresh = await db.Notifications.AsNoTracking()
+                //     .Where(n => n.NotificationId > lastDispatchedId)
+                //     .OrderBy(n => n.NotificationId)
+                //     .Take(200)
+                //     .Select(n => new { n.NotificationId, n.RecipientUserId, n.EventType, n.MessageText, n.PaperId, n.CreatedAt, n.ReadAt })
+                //     .ToListAsync(stoppingToken);
+                List<NewNotificationRow> fresh = await db.Database
+                    .SqlQuery<NewNotificationRow>($@"
+                        SELECT TOP (200)
+                            notification_id AS NotificationId,
+                            recipient_user_id AS RecipientUserId,
+                            event_type AS EventType,
+                            message_text AS MessageText,
+                            paper_id AS PaperId,
+                            created_at AS CreatedAt,
+                            read_at AS ReadAt
+                        FROM dbo.NOTIFICATION
+                        WHERE notification_id > {lastDispatchedId}
+                        ORDER BY notification_id")
                     .ToListAsync(stoppingToken);
 
-                foreach (var notification in fresh)
+                foreach (NewNotificationRow notification in fresh)
                 {
                     NotificationResponse payload = new NotificationResponse
                     {
@@ -117,6 +137,24 @@ public class NotificationDispatcher : BackgroundService
             await _signal.WaitAsync(_pollInterval, stoppingToken);
         }
     }
+
+    // * One NOTIFICATION row to push
+    private class NewNotificationRow
+    {
+        public int NotificationId { get; set; }
+
+        public int RecipientUserId { get; set; }
+
+        public string EventType { get; set; } = null!;
+
+        public string MessageText { get; set; } = null!;
+
+        public int? PaperId { get; set; }
+
+        public DateTime CreatedAt { get; set; }
+
+        public DateTime? ReadAt { get; set; }
+    }
 }
 
 // * Runs dbo.usp_SendDueReminders on a timer: one in-app reminder per assignment and deadline, within two days of it
@@ -145,9 +183,19 @@ public class DeadlineReminderJob : BackgroundService
                 BiitDbContext db = scope.ServiceProvider.GetRequiredService<BiitDbContext>();
 
                 // ? Safe to repeat: the procedure records each (assignment, deadline) pair in DEADLINE_REMINDER
-                int before = await db.Notifications.AsNoTracking().CountAsync(n => n.EventType == NotificationEvents.DueReminder, stoppingToken);
+                // ORIGINAL LINQ (kept for reference)
+                // int before = await db.Notifications.AsNoTracking().CountAsync(n => n.EventType == NotificationEvents.DueReminder, stoppingToken);
+                List<int> beforeCounts = await db.Database
+                    .SqlQuery<int>($@"SELECT COUNT(*) AS Value FROM dbo.NOTIFICATION WHERE event_type = {NotificationEvents.DueReminder}")
+                    .ToListAsync(stoppingToken);
+                int before = beforeCounts[0];
                 await db.Database.ExecuteSqlRawAsync("EXEC dbo.usp_SendDueReminders", stoppingToken);
-                int sent = await db.Notifications.AsNoTracking().CountAsync(n => n.EventType == NotificationEvents.DueReminder, stoppingToken) - before;
+                // ORIGINAL LINQ (kept for reference)
+                // int sent = await db.Notifications.AsNoTracking().CountAsync(n => n.EventType == NotificationEvents.DueReminder, stoppingToken) - before;
+                List<int> afterCounts = await db.Database
+                    .SqlQuery<int>($@"SELECT COUNT(*) AS Value FROM dbo.NOTIFICATION WHERE event_type = {NotificationEvents.DueReminder}")
+                    .ToListAsync(stoppingToken);
+                int sent = afterCounts[0] - before;
                 if (sent > 0)
                 {
                     _logger.LogInformation("Sent {Count} deadline reminders", sent);
